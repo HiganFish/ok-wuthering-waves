@@ -49,6 +49,7 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "account_tag": "default",
         "profile_root": "cache/playwright_headless",
         "cdp_url": "",
+        "login_cdp_url": "",
         "navigation_timeout": 60,
         "queue_timeout": 3600,
         "isolate_task_worker": True,
@@ -232,6 +233,10 @@ class PluginSettingsStore:
             data["cloud"]["cdp_url"] = (env.get("OKWW_CDP_URL") or "").strip()
         elif "CGM_BROWSER_CDP_URL" in env:
             data["cloud"]["cdp_url"] = (env.get("CGM_BROWSER_CDP_URL") or "").strip()
+        if "OKWW_LOGIN_CDP_URL" in env:
+            data["cloud"]["login_cdp_url"] = (env.get("OKWW_LOGIN_CDP_URL") or "").strip()
+        elif "CGM_LOGIN_BROWSER_CDP_URL" in env:
+            data["cloud"]["login_cdp_url"] = (env.get("CGM_LOGIN_BROWSER_CDP_URL") or "").strip()
         if env.get("OKWW_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKWW_PROFILE_ROOT"].strip()
         if env.get("OKWW_ACCOUNT_TAG"):
@@ -304,6 +309,8 @@ class PluginSettingsStore:
         if isinstance(cleaned.get("cloud"), dict):
             if "OKWW_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
                 cleaned["cloud"].pop("cdp_url", None)
+            if "OKWW_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
+                cleaned["cloud"].pop("login_cdp_url", None)
             if env.get("OKWW_ISOLATE_TASK_WORKER") is not None:
                 cleaned["cloud"].pop("isolate_task_worker", None)
             if env.get("OKWW_PROFILE_ROOT"):

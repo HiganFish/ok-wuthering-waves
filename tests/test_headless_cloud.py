@@ -2795,9 +2795,9 @@ class TestCloudGameManagerIntegrationFixes(unittest.TestCase):
 
             orig_stop_browser = rt.stop_browser
 
-            def _slow_stop_browser():
+            def _slow_stop_browser(purpose: str = "all"):
                 time.sleep(0.15)
-                orig_stop_browser()
+                orig_stop_browser(purpose=purpose)
                 teardown_done.set()
 
             rt.cloud.enter_game = _blocking_enter  # type: ignore[method-assign]
@@ -2937,6 +2937,209 @@ class TestCloudGameManagerIntegrationFixes(unittest.TestCase):
             finally:
                 release_ev.set()
                 t.join(timeout=2.0)
+
+    def test_login_cdp_url_env_overlay_memory_only_and_explicit_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "headless_cloud.json"
+            cfg_path.write_text(
+                json.dumps({"cloud": {"cdp_url": "http://127.0.0.1:9222", "login_cdp_url": "http://127.0.0.1:9999"}}),
+                encoding="utf-8",
+            )
+            # CGM_LOGIN_BROWSER_CDP_URL fallback works and stays memory-only
+            with mock.patch.dict(
+                os.environ,
+                {"CGM_LOGIN_BROWSER_CDP_URL": "http://127.0.0.1:9223"},
+                clear=False,
+            ):
+                os.environ.pop("OKWW_LOGIN_CDP_URL", None)
+                store = PluginSettingsStore(path=cfg_path)
+                self.assertEqual(store.get()["cloud"]["login_cdp_url"], "http://127.0.0.1:9223")
+                store.update({"cloud": {"login_cdp_url": "http://127.0.0.1:9223", "account_tag": "login_u1"}})
+                on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(on_disk["cloud"]["login_cdp_url"], "http://127.0.0.1:9999")
+                self.assertEqual(on_disk["cloud"]["account_tag"], "login_u1")
+
+            # OKWW_LOGIN_CDP_URL takes precedence over CGM_LOGIN_BROWSER_CDP_URL
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "OKWW_LOGIN_CDP_URL": "http://127.0.0.1:9224",
+                    "CGM_LOGIN_BROWSER_CDP_URL": "http://127.0.0.1:9223",
+                },
+                clear=False,
+            ):
+                store2 = PluginSettingsStore(path=cfg_path)
+                self.assertEqual(store2.get()["cloud"]["login_cdp_url"], "http://127.0.0.1:9224")
+
+            # Explicit empty OKWW_LOGIN_CDP_URL="" disables login_cdp_url even when stale disk or CGM var is set
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "OKWW_LOGIN_CDP_URL": "",
+                    "CGM_LOGIN_BROWSER_CDP_URL": "http://127.0.0.1:9223",
+                },
+                clear=False,
+            ):
+                store3 = PluginSettingsStore(path=cfg_path)
+                self.assertEqual(store3.get()["cloud"]["login_cdp_url"], "")
+
+    def test_dual_browser_login_isolation_and_purpose_scoped_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "OKWW_CDP_URL": "http://127.0.0.1:9222",
+                    "OKWW_LOGIN_CDP_URL": "http://127.0.0.1:9223",
+                },
+                clear=False,
+            ):
+                rt = HeadlessRuntime(configs_dir=Path(td) / "cfg", logs_dir=Path(td) / "logs")
+                svc = HeadlessApiService(rt, access_token="dual-tok")
+                self.assertTrue(rt.has_dedicated_login_browser())
+                self.assertIsNot(rt.get_login_cloud(), rt.cloud)
+
+                created: list[Any] = []
+
+                class _DualCap:
+                    def __init__(self, cfg, exit_event):
+                        self.account_tag = sanitize_account_tag(cfg.get("account_tag", "default"))
+                        self.cdp_url = str(cfg.get("cdp_url") or "")
+                        self.is_conn = False
+                        self.closed = False
+                        self.frame_source = "none"
+                        self.last_http_error = None
+                        self.jpeg_tag = f"jpeg:{self.cdp_url}".encode("utf-8")
+                        created.append(self)
+
+                    def start_browser(self):
+                        self.is_conn = True
+
+                    def connected(self):
+                        return self.is_conn and not self.closed
+
+                    def close(self):
+                        self.closed = True
+                        self.is_conn = False
+
+                    def get_current_url(self):
+                        return "https://mc.kurogames.com/cloud/#/"
+
+                    def get_visible_text(self):
+                        return "开始游戏"
+
+                    def evaluate_all_frames(self, *a, **kw):
+                        return []
+
+                    def get_auth_signals(self):
+                        return {"has_token": False, "has_sdk_token": False}
+
+                    def has_live_webrtc_video(self):
+                        return False
+
+                    def capture_jpeg(self, quality=70, width=None):
+                        return self.jpeg_tag
+
+                    def capture_png(self):
+                        return b"\x89PNG" + self.jpeg_tag
+
+                with mock.patch("plugins.headless_cloud.runtime.HeadlessBrowserCaptureMethod", _DualCap):
+                    # 1. Start task browser on :9222
+                    st_code, _ = svc.handle_json(
+                        "POST",
+                        "/api/cloudgame/start",
+                        body={"account_tag": "task_acc"},
+                        auth_header="Bearer dual-tok",
+                    )
+                    self.assertEqual(st_code, 200)
+                    self.assertEqual(len(created), 1)
+                    task_cap = created[0]
+                    self.assertEqual(task_cap.cdp_url, "http://127.0.0.1:9222")
+                    self.assertEqual(task_cap.account_tag, "task_acc")
+                    self.assertIs(rt._browser_capture, task_cap)
+                    self.assertIsNone(rt._login_browser_capture)
+
+                    # 2. Start dedicated login browser on :9223 without disturbing task browser on :9222
+                    st_code2, _ = svc.handle_json(
+                        "POST",
+                        "/api/cloudgame/start",
+                        body={"account_tag": "login_acc", "purpose": "login"},
+                        auth_header="Bearer dual-tok",
+                    )
+                    self.assertEqual(st_code2, 200)
+                    self.assertEqual(len(created), 2)
+                    login_cap = created[1]
+                    self.assertEqual(login_cap.cdp_url, "http://127.0.0.1:9223")
+                    self.assertEqual(login_cap.account_tag, "login_acc")
+                    self.assertTrue(task_cap.connected())
+                    self.assertTrue(login_cap.connected())
+
+                    # 3. Verify login endpoints route to _login_cloud (not task cloud), while screenshot uses task
+                    rt._login_cloud.login_status = mock.MagicMock(return_value={"ok": True, "stage": "login_pool"})  # type: ignore[method-assign]
+                    rt.cloud.login_status = mock.MagicMock(side_effect=AssertionError("task cloud should not handle login"))  # type: ignore[method-assign]
+                    rt._login_cloud.login_get_captcha_image = mock.MagicMock(return_value=b"\x89PNGlogin_captcha")  # type: ignore[method-assign]
+                    rt.cloud.login_get_captcha_image = mock.MagicMock(side_effect=AssertionError("task cloud should not handle captcha"))  # type: ignore[method-assign]
+
+                    l_code, l_body = svc.handle_json("GET", "/api/cloudgame/login/status", auth_header="Bearer dual-tok")
+                    self.assertEqual(l_code, 200)
+                    self.assertEqual(l_body["data"]["stage"], "login_pool")
+
+                    c_code, c_bytes, c_media = svc.get_captcha_image_bytes()
+                    self.assertEqual(c_code, 200)
+                    self.assertEqual(c_media, "image/png")
+                    self.assertEqual(c_bytes, b"\x89PNGlogin_captcha")
+
+                    s_code, s_bytes, _ = svc.get_screenshot_bytes()
+                    self.assertEqual(s_code, 200)
+                    self.assertEqual(s_bytes, b"jpeg:http://127.0.0.1:9222")
+
+                    s_login_code, s_login_bytes, _ = svc.get_screenshot_bytes(purpose="login")
+                    self.assertEqual(s_login_code, 200)
+                    self.assertEqual(s_login_bytes, b"jpeg:http://127.0.0.1:9223")
+
+                    # 4. Task completion cleanup (stop_browser(purpose="task")) leaves login browser untouched
+                    rt.stop_browser(purpose="task")
+                    self.assertTrue(task_cap.closed)
+                    self.assertIsNone(rt._browser_capture)
+                    self.assertFalse(login_cap.closed)
+                    self.assertTrue(login_cap.connected())
+                    self.assertIs(rt._login_browser_capture, login_cap)
+
+                    # Re-start task browser so both are active before testing purpose="login" stop
+                    st_re, _ = svc.handle_json(
+                        "POST",
+                        "/api/cloudgame/start",
+                        body={"account_tag": "task_acc"},
+                        auth_header="Bearer dual-tok",
+                    )
+                    self.assertEqual(st_re, 200)
+                    task_cap2 = rt._browser_capture
+                    self.assertIsNotNone(task_cap2)
+                    self.assertTrue(task_cap2.connected())
+
+                    # 5. POST /api/cloudgame/stop {"purpose": "login"} closes ONLY login browser; task stays alive!
+                    stop_code, _ = svc.handle_json(
+                        "POST",
+                        "/api/cloudgame/stop",
+                        body={"purpose": "login"},
+                        auth_header="Bearer dual-tok",
+                    )
+                    self.assertEqual(stop_code, 200)
+                    self.assertTrue(login_cap.closed)
+                    self.assertIsNone(rt._login_browser_capture)
+                    self.assertFalse(task_cap2.closed)
+                    self.assertTrue(task_cap2.connected())
+                    self.assertIs(rt._browser_capture, task_cap2)
+
+                    # 6. Default POST /api/cloudgame/stop (purpose="all") stops remaining task browser
+                    stop_all_code, _ = svc.handle_json(
+                        "POST",
+                        "/api/cloudgame/stop",
+                        body={},
+                        auth_header="Bearer dual-tok",
+                    )
+                    self.assertEqual(stop_all_code, 200)
+                    self.assertTrue(task_cap2.closed)
+                    self.assertIsNone(rt._browser_capture)
 
 
 if __name__ == "__main__":

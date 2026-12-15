@@ -239,14 +239,29 @@ class HeadlessApiService:
             # Cloud game & SMS login
             if m == "GET" and p == "/api/cloudgame/status":
                 live = q.get("inspect", "true").lower() in ("1", "true", "yes")
-                st = self.runtime.get_cloud_status(live=live)
+                purpose = str(q.get("purpose") or "task").strip().lower()
+                if purpose == "login":
+                    login_cloud = self.runtime.get_login_cloud()
+                    st = login_cloud.inspect_state() if live else login_cloud.get_status()
+                else:
+                    st = self.runtime.get_cloud_status(live=live)
                 return 200, envelope(True, "ok", st)
             if m == "POST" and p == "/api/cloudgame/start":
-                st = self.runtime.ensure_browser_started(account_tag=payload.get("account_tag"))
+                purpose = str(payload.get("purpose") or "task").strip().lower()
+                st = self.runtime.ensure_browser_started(
+                    account_tag=payload.get("account_tag"),
+                    purpose=purpose,
+                )
                 return 200, envelope(True, "browser started", st)
             if m == "POST" and p == "/api/cloudgame/stop":
-                self.runtime.stop_browser()
-                return 200, envelope(True, "browser stopped", self.runtime.cloud.get_status())
+                purpose = str(payload.get("purpose") or "all").strip().lower()
+                self.runtime.stop_browser(purpose=purpose)
+                st = (
+                    self.runtime.get_login_cloud().get_status()
+                    if purpose == "login"
+                    else self.runtime.cloud.get_status()
+                )
+                return 200, envelope(True, "browser stopped", st)
             if m == "POST" and p == "/api/cloudgame/enter":
                 timeout = float(payload.get("timeout", 120))
                 tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
@@ -255,11 +270,12 @@ class HeadlessApiService:
                 res = self.runtime.cloud.enter_game(timeout=timeout, account_tag=tag)
                 return 200, envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/reload":
-                ok, msg, data = self.runtime.operator_call("reload", {})
+                purpose = str(payload.get("purpose") or "task").strip().lower()
+                ok, msg, data = self.runtime.operator_call("reload", {}, purpose=purpose)
                 return (200 if ok else 400), envelope(ok, msg, data)
             if m == "POST" and p == "/api/cloudgame/sms/send":
                 phone = str(payload.get("phone", ""))
-                res = self.runtime.cloud.sms_send_code(phone)
+                res = self.runtime.get_login_cloud().sms_send_code(phone)
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/sms/verify":
                 code = str(payload.get("code", ""))
@@ -268,7 +284,7 @@ class HeadlessApiService:
                 )
                 timeout = float(payload.get("timeout", 15.0))
                 poll_interval = float(payload.get("poll_interval", 0.5))
-                res = self.runtime.cloud.sms_verify_code(
+                res = self.runtime.get_login_cloud().sms_verify_code(
                     code, account_tag=tag, timeout=timeout, poll_interval=poll_interval
                 )
                 ok = bool(res.get("ok")) and bool(res.get("logged_in"))
@@ -276,32 +292,36 @@ class HeadlessApiService:
 
             # Cloud game stepwise login
             if m == "GET" and p == "/api/cloudgame/login/status":
-                res = self.runtime.cloud.login_status()
+                res = self.runtime.get_login_cloud().login_status()
                 return 200, envelope(bool(res.get("ok", True)), res.get("message", "ok"), res)
             if m == "POST" and p == "/api/cloudgame/login/open":
+                if bool(payload.get("auto_start", False)):
+                    self.runtime.ensure_browser_started(account_tag=payload.get("account_tag"), purpose="login")
                 force = bool(payload.get("force", False))
                 timeout = float(payload.get("timeout", 8.0))
                 poll_interval = float(payload.get("poll_interval", 0.4))
-                res = self.runtime.cloud.login_open(force=force, timeout=timeout, poll_interval=poll_interval)
+                res = self.runtime.get_login_cloud().login_open(
+                    force=force, timeout=timeout, poll_interval=poll_interval
+                )
                 return (200 if res.get("ok") else 400), envelope(
                     bool(res.get("ok")), res.get("message", ""), res
                 )
             if m == "POST" and p == "/api/cloudgame/login/phone":
                 phone = str(payload.get("phone", ""))
                 agree = bool(payload.get("agree", True))
-                res = self.runtime.cloud.login_input_phone(phone, agree=agree)
+                res = self.runtime.get_login_cloud().login_input_phone(phone, agree=agree)
                 return (200 if res.get("ok") else 400), envelope(
                     bool(res.get("ok")), res.get("message", ""), res
                 )
             if m == "POST" and p == "/api/cloudgame/login/code/send":
                 timeout = float(payload.get("timeout", 4.0))
                 poll_interval = float(payload.get("poll_interval", 0.4))
-                res = self.runtime.cloud.login_send_code(timeout=timeout, poll_interval=poll_interval)
+                res = self.runtime.get_login_cloud().login_send_code(timeout=timeout, poll_interval=poll_interval)
                 return (200 if res.get("ok") else 400), envelope(
                     bool(res.get("ok")), res.get("message", ""), res
                 )
             if m == "GET" and p == "/api/cloudgame/login/captcha":
-                res = self.runtime.cloud.login_get_captcha()
+                res = self.runtime.get_login_cloud().login_get_captcha()
                 return 200, envelope(bool(res.get("ok", True)), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/captcha/interact":
                 action = str(payload.get("action", ""))
@@ -311,13 +331,13 @@ class HeadlessApiService:
                     params = raw_params
                 else:
                     params = {k: v for k, v in payload.items() if k not in ("action", "wait_after")}
-                res = self.runtime.cloud.login_interact_captcha(action, params, wait_after=wait_after)
+                res = self.runtime.get_login_cloud().login_interact_captcha(action, params, wait_after=wait_after)
                 return (200 if res.get("ok") else 400), envelope(
                     bool(res.get("ok")), res.get("message", ""), res
                 )
             if m == "POST" and p == "/api/cloudgame/login/code/input":
                 code = str(payload.get("code", ""))
-                res = self.runtime.cloud.login_input_code(code)
+                res = self.runtime.get_login_cloud().login_input_code(code)
                 return (200 if res.get("ok") else 400), envelope(
                     bool(res.get("ok")), res.get("message", ""), res
                 )
@@ -327,7 +347,9 @@ class HeadlessApiService:
                 )
                 timeout = float(payload.get("timeout", 15.0))
                 poll_interval = float(payload.get("poll_interval", 0.5))
-                res = self.runtime.cloud.login_submit(account_tag=tag, timeout=timeout, poll_interval=poll_interval)
+                res = self.runtime.get_login_cloud().login_submit(
+                    account_tag=tag, timeout=timeout, poll_interval=poll_interval
+                )
                 ok = bool(res.get("ok")) and bool(res.get("logged_in"))
                 if ok:
                     return 200, envelope(True, res.get("message", "ok"), res)
@@ -337,7 +359,7 @@ class HeadlessApiService:
                     "account_tag", "default"
                 )
                 if bool(payload.get("auto_start", False)):
-                    self.runtime.ensure_browser_started(account_tag=tag)
+                    self.runtime.ensure_browser_started(account_tag=tag, purpose="login")
                 raw_info = payload.get("sdk_login_info") or payload.get("sdkLoginInfo")
                 if isinstance(raw_info, dict):
                     sdk_info = dict(raw_info)
@@ -353,7 +375,7 @@ class HeadlessApiService:
                 reload_page = bool(payload.get("reload", True))
                 verify_timeout = float(payload.get("verify_timeout", 8.0))
                 poll_interval = float(payload.get("poll_interval", 0.5))
-                res = self.runtime.cloud.inject_session(
+                res = self.runtime.get_login_cloud().inject_session(
                     sdk_info,
                     kr_sdk_storage=kr_sdk,
                     account_tag=tag,
@@ -429,7 +451,8 @@ class HeadlessApiService:
                 op_method = str(payload.get("method", "")).strip()
                 if not op_method:
                     return 400, envelope(False, "method is required")
-                ok, msg, res = self.runtime.operator_call(op_method, payload.get("params"))
+                purpose = str(payload.get("purpose") or "task").strip().lower()
+                ok, msg, res = self.runtime.operator_call(op_method, payload.get("params"), purpose=purpose)
                 return (200 if ok else 400), envelope(ok, msg, res)
 
             return 404, envelope(False, f"Endpoint not found: {m} {p}")
@@ -445,13 +468,20 @@ class HeadlessApiService:
             return 500, envelope(False, str(err))
 
     def get_screenshot_bytes(
-        self, *, fmt: str = "jpeg", quality: int = 70, width: int | None = None
+        self,
+        *,
+        fmt: str = "jpeg",
+        quality: int = 70,
+        width: int | None = None,
+        purpose: str = "task",
     ) -> tuple[int, bytes, str]:
-        cap = self.runtime._browser_capture
+        use_login = (purpose or "task").strip().lower() == "login" and self.runtime.has_dedicated_login_browser()
+        cap = self.runtime._login_browser_capture if use_login else self.runtime._browser_capture
         if cap is None or not cap.connected():
-            worker_jpg = self.runtime.get_worker_preview_bytes()
-            if worker_jpg:
-                return 200, worker_jpg, "image/jpeg"
+            if not use_login:
+                worker_jpg = self.runtime.get_worker_preview_bytes()
+                if worker_jpg:
+                    return 200, worker_jpg, "image/jpeg"
             return 404, json.dumps(envelope(False, "Browser not running")).encode("utf-8"), "application/json"
         if fmt.lower() == "png":
             data = cap.capture_png()
@@ -464,7 +494,7 @@ class HeadlessApiService:
         return 200, data, media
 
     def get_captcha_image_bytes(self) -> tuple[int, bytes, str]:
-        data = self.runtime.cloud.login_get_captcha_image()
+        data = self.runtime.get_login_cloud().login_get_captcha_image()
         if isinstance(data, (bytes, bytearray)) and data:
             return 200, bytes(data), "image/png"
         return 404, json.dumps(envelope(False, "No active captcha")).encode("utf-8"), "application/json"
@@ -498,8 +528,9 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
             return JSONResponse(envelope(False, "Invalid quality parameter"), status_code=400)
         width_raw = request.query_params.get("width")
         width = int(width_raw) if (width_raw and width_raw.isdigit()) else None
+        purpose = request.query_params.get("purpose", "task")
         status, data, media = await asyncio.to_thread(
-            service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width
+            service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width, purpose=purpose
         )
         return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
 
@@ -672,7 +703,10 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                     self._send_json(400, envelope(False, "Invalid quality parameter"))
                     return
                 st, data, media = service.get_screenshot_bytes(
-                    fmt=query.get("format", "jpeg"), quality=qual, width=w
+                    fmt=query.get("format", "jpeg"),
+                    quality=qual,
+                    width=w,
+                    purpose=query.get("purpose", "task"),
                 )
                 self.send_response(st)
                 self.send_header("Content-Type", media)
