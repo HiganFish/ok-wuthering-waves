@@ -35,7 +35,11 @@ from plugins.headless_cloud import (
     ServerMaintenanceError,
 )
 from plugins.headless_cloud.config_overlay import PluginSettingsStore, build_headless_ok_config
-from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod, sanitize_account_tag
+from plugins.headless_cloud.headless_browser import (
+    HeadlessBrowserCaptureMethod,
+    ensure_loopback_no_proxy,
+    sanitize_account_tag,
+)
 from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
 from plugins.headless_cloud.kuro_cloud import KuroCloudManager
 from plugins.headless_cloud.llm_vision import LlmVision
@@ -736,6 +740,7 @@ class HeadlessRuntime:
         proc: subprocess.Popen[str] | None = None
         try:
             logger.info("Spawning isolated OK-WW task worker for account='%s', tasks=%s", tag, [p[0] for p in task_pairs])
+            worker_env = ensure_loopback_no_proxy(dict(os.environ))
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -745,6 +750,7 @@ class HeadlessRuntime:
                 errors="replace",
                 bufsize=1,
                 cwd=str(self.repo_root),
+                env=worker_env,
             )
             self._worker_proc = proc
             if proc.stdout is not None:
@@ -997,7 +1003,7 @@ class HeadlessRuntime:
         return exit_code
 
     def _execute_single_ok_task(self, ok_inst: Any, task_selector: str | int) -> None:
-        """Run one OK-WW task without poisoning ok_inst.exit_event for subsequent runs."""
+        """Run one OK-WW task without poisoning ok_inst.exit_event and surface underlying task errors."""
         task_obj, is_trigger = ok_inst.get_task(task_selector)
         if hasattr(ok_inst, "exit_event") and ok_inst.exit_event.is_set():
             ok_inst.exit_event.clear()
@@ -1006,17 +1012,52 @@ class HeadlessRuntime:
             ok_inst.run_trigger_task(task_obj)
             return
 
-        started = ok_inst.headless_app.start_controller.do_start(task_obj, exit_after=False)
-        if not started:
-            raise RuntimeError(f"Start task failed: {getattr(task_obj, 'name', task_selector)}")
+        # Capture unhandled exceptions inside TaskExecutor's worker thread so they are not swallowed as success
+        task_errors: list[BaseException] = []
+        orig_run = getattr(task_obj, "run", None)
+        wrapped_run = False
+        if callable(orig_run):
+            def _capturing_run(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return orig_run(*args, **kwargs)
+                except BaseException as err:
+                    if type(err).__name__ not in ("TaskDisabledException", "FinishedException"):
+                        task_errors.append(err)
+                    raise
 
-        executor = ok_inst.task_executor
-        while not self.exit_event.is_set() and not self._task_stop_event.is_set():
-            if self.cloud.state == "maintenance":
-                break
-            if not getattr(task_obj, "enabled", False) and getattr(executor, "current_task", None) is not task_obj:
-                break
-            time.sleep(0.5)
+            try:
+                setattr(task_obj, "run", _capturing_run)
+                wrapped_run = True
+            except Exception:
+                wrapped_run = False
+
+        try:
+            start_ctrl = ok_inst.headless_app.start_controller
+            if hasattr(start_ctrl, "_headless_last_device_error"):
+                setattr(start_ctrl, "_headless_last_device_error", "")
+            started = start_ctrl.do_start(task_obj, exit_after=False)
+            if not started:
+                detail = str(getattr(start_ctrl, "_headless_last_device_error", "") or "").strip()
+                task_name = getattr(task_obj, "name", task_selector)
+                msg = f"Start task failed ({task_name}): {detail}" if detail else f"Start task failed: {task_name}"
+                raise RuntimeError(msg)
+
+            executor = ok_inst.task_executor
+            while not self.exit_event.is_set() and not self._task_stop_event.is_set():
+                if self.cloud.state == "maintenance":
+                    break
+                if not getattr(task_obj, "enabled", False) and getattr(executor, "current_task", None) is not task_obj:
+                    break
+                time.sleep(0.5)
+        finally:
+            if wrapped_run and orig_run is not None:
+                try:
+                    setattr(task_obj, "run", orig_run)
+                except Exception:
+                    pass
+
+        if task_errors and not self._task_stop_event.is_set() and not self.exit_event.is_set():
+            raise task_errors[0]
 
     def stop_tasks(self, *, join_timeout: float = 8.0) -> dict[str, Any]:
         self._task_stop_event.set()

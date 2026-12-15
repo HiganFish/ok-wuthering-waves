@@ -138,6 +138,26 @@ except ImportError:
             return False
 
 
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def ensure_loopback_no_proxy(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure loopback hosts bypass HTTP(S)/ALL proxies so local CDP attach never routes through a proxy."""
+    target = os.environ if env is None else env
+    if not any(target.get(k) for k in _PROXY_ENV_KEYS):
+        return target  # type: ignore[return-value]
+    existing = target.get("NO_PROXY") or target.get("no_proxy") or ""
+    items = [part.strip() for part in existing.split(",") if part.strip()]
+    for host in _LOOPBACK_NO_PROXY_HOSTS:
+        if host not in items:
+            items.append(host)
+    merged = ",".join(items)
+    target["NO_PROXY"] = merged
+    target["no_proxy"] = merged
+    return target  # type: ignore[return-value]
+
+
 def sanitize_account_tag(account_tag: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", (account_tag or "").strip()).strip("_")
     return safe or "default"
@@ -361,7 +381,12 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 logger.warning("Initial CDP browser attach failed (%s); retrying once...", first_err)
                 await self._close_async()
                 await asyncio.sleep(0.5)
-                await self._launch_browser_async()
+                try:
+                    await self._launch_browser_async()
+                except Exception as second_err:
+                    raise CaptureException(
+                        f"Failed to attach external Chromium via CDP ({self.cdp_url}): {second_err}"
+                    ) from second_err
             return
         try:
             await self._launch_browser_async()
@@ -378,6 +403,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     async def _launch_browser_async(self) -> None:
         from playwright.async_api import async_playwright
 
+        if self.cdp_url:
+            ensure_loopback_no_proxy()
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
         self._last_http_error = None
@@ -484,9 +511,10 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         await asyncio.sleep(0.1)
         url = self.config.get("url") or "https://mc.kurogames.com/cloud/#/"
 
-        # Select or create primary page
-        self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
-        for extra_page in list(self.browser.pages):
+        # Select or create primary open page (avoiding stale/closed pages on reused CDP contexts)
+        open_pages = [p for p in list(self.browser.pages) if not p.is_closed()]
+        self.page = open_pages[0] if open_pages else await self.browser.new_page()
+        for extra_page in open_pages[1:]:
             if extra_page is not self.page:
                 try:
                     await extra_page.close()
@@ -555,7 +583,12 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self._cdp = None
         if self.page is not None:
             try:
-                if not self._owns_browser and self.browser is not None and len(self.browser.pages) <= 1:
+                open_count = (
+                    len([p for p in list(self.browser.pages) if not p.is_closed()])
+                    if self.browser is not None
+                    else 0
+                )
+                if not self._owns_browser and self.browser is not None and open_count <= 1:
                     # Keep the shared external Chromium alive by parking its last tab on about:blank
                     await self.page.goto("about:blank", timeout=5000)
                 else:

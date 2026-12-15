@@ -85,8 +85,8 @@ def install_hooks(
 
             orig_find_font = getattr(ok_screenshot, "find_first_existing_file", None)
             if callable(orig_find_font):
-                def _safe_find_first_existing_file(filenames: Any, directory: Any) -> str:
-                    found = orig_find_font(filenames, directory)
+                def _safe_find_first_existing_file(*args: Any, **kwargs: Any) -> str:
+                    found = orig_find_font(*args, **kwargs)
                     return str(found) if found else ""
 
                 _patch(ok_screenshot, "find_first_existing_file", _safe_find_first_existing_file)
@@ -203,8 +203,16 @@ def install_hooks(
 
             cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
             if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
-                cm.start_browser()
-            return orig_check_device_error(self_sc)
+                try:
+                    cm.start_browser()
+                except Exception as err:
+                    msg = f"Headless browser start/attach failed: {err}"
+                    logger.error(msg)
+                    setattr(self_sc, "_headless_last_device_error", msg)
+                    return msg
+            res = orig_check_device_error(self_sc)
+            setattr(self_sc, "_headless_last_device_error", str(res) if res else "")
+            return res
 
         _patch(StartController, "check_device_error", _headless_check_device_error)
         installed["start_controller"] = True
@@ -315,6 +323,7 @@ def install_hooks(
                 settle_time: float = -1,
                 frame_processor: Any = None,
                 target_height: int = 0,
+                **extra_kwargs: Any,
             ) -> Any:
                 # First run native template matching without raising so we can offer LLM fallback once
                 found = orig_wait_feature(
@@ -334,6 +343,7 @@ def install_hooks(
                     settle_time=settle_time,
                     frame_processor=frame_processor,
                     target_height=target_height,
+                    **extra_kwargs,
                 )
                 if found is not None:
                     return found

@@ -36,10 +36,12 @@ from plugins.headless_cloud.config_overlay import (
     mask_secret,
 )
 from plugins.headless_cloud.headless_browser import (
+    CaptureException,
     HeadlessBrowserCaptureMethod,
     PROFILE_LOCK_FILES,
     build_chromium_launch_args,
     clean_profile_locks,
+    ensure_loopback_no_proxy,
     sanitize_account_tag,
 )
 from plugins.headless_cloud.kuro_cloud import (
@@ -3140,6 +3142,207 @@ class TestCloudGameManagerIntegrationFixes(unittest.TestCase):
                     self.assertEqual(stop_all_code, 200)
                     self.assertTrue(task_cap2.closed)
                     self.assertIsNone(rt._browser_capture)
+
+    def test_posix_check_mutex_matches_upstream_signature_and_loopback_no_proxy(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_file = Path(td) / "upstream_sig.lock"
+            release_posix_mutex()
+            try:
+                # Upstream ok.util.process.check_mutex(wait_time=5, kill_wait_time=3, gui=False)
+                self.assertTrue(posix_check_mutex(wait_time=5, kill_wait_time=3, gui=False, lock_path=lock_file))
+                release_posix_mutex()
+                self.assertTrue(posix_check_mutex(5, 3, True, lock_file))
+            finally:
+                release_posix_mutex()
+
+        # No proxy set -> NO_PROXY untouched
+        clean_env: dict[str, str] = {}
+        ensure_loopback_no_proxy(clean_env)
+        self.assertNotIn("NO_PROXY", clean_env)
+
+        # ALL_PROXY set -> 127.0.0.1,localhost,::1 appended without losing existing NO_PROXY
+        proxied_env = {"ALL_PROXY": "socks5://10.0.0.1:1080", "NO_PROXY": ".internal.local"}
+        ensure_loopback_no_proxy(proxied_env)
+        for host in (".internal.local", "127.0.0.1", "localhost", "::1"):
+            self.assertIn(host, proxied_env["NO_PROXY"].split(","))
+        self.assertEqual(proxied_env["NO_PROXY"], proxied_env["no_proxy"])
+
+    def test_cdp_attach_handles_closed_pages_and_surfaces_connect_error_and_task_errors(self):
+        # 1. CDP attach skips closed pages and creates a fresh page when all existing pages are closed
+        cap = HeadlessBrowserCaptureMethod(
+            {"cdp_url": "http://127.0.0.1:9222", "capture": "screenshot", "fake_pointer_lock": False},
+            threading.Event(),
+        )
+        try:
+            events: list[tuple[str, Any]] = []
+
+            class _FakePage:
+                def __init__(self, closed: bool, url: str = "about:blank"):
+                    self._closed = closed
+                    self.url = url
+
+                def is_closed(self) -> bool:
+                    return self._closed
+
+                def on(self, evt: str, cb: Any) -> None:
+                    events.append(("on", evt))
+
+                async def set_viewport_size(self, size: dict[str, int]) -> None:
+                    events.append(("viewport", (size["width"], size["height"])))
+
+                async def goto(self, url: str, timeout: int = 5000, wait_until: str = "domcontentloaded") -> None:
+                    self.url = url
+                    events.append(("goto", url))
+
+                async def close(self) -> None:
+                    self._closed = True
+                    events.append(("close", self.url))
+
+            class _FakeCdpSession:
+                async def send(self, method: str, params=None) -> None:
+                    events.append(("cdp_send", method))
+
+                async def detach(self) -> None:
+                    events.append(("cdp_detach", None))
+
+            closed_page = _FakePage(closed=True, url="chrome://stale")
+            fresh_page = _FakePage(closed=False, url="about:blank")
+
+            class _FakeContext:
+                def __init__(self):
+                    self.pages = [closed_page]
+
+                async def new_page(self):
+                    events.append(("new_page", None))
+                    self.pages.append(fresh_page)
+                    return fresh_page
+
+                async def new_cdp_session(self, page):
+                    return _FakeCdpSession()
+
+            class _FakeCdpBrowser:
+                def __init__(self):
+                    self.contexts = [_FakeContext()]
+
+            class _FakeChromium:
+                async def connect_over_cdp(self, url: str):
+                    events.append(("connect_over_cdp", url))
+                    return _FakeCdpBrowser()
+
+            class _FakePlaywright:
+                def __init__(self):
+                    self.chromium = _FakeChromium()
+
+                async def stop(self):
+                    events.append(("pw_stop", None))
+
+            class _FakeAsyncPw:
+                async def start(self):
+                    return _FakePlaywright()
+
+            import sys
+            import types
+
+            fake_pw_mod = types.ModuleType("playwright.async_api")
+            fake_pw_mod.async_playwright = lambda: _FakeAsyncPw()  # type: ignore[attr-defined]
+            fake_pw_pkg = types.ModuleType("playwright")
+            fake_pw_pkg.async_api = fake_pw_mod  # type: ignore[attr-defined]
+
+            with mock.patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.async_api": fake_pw_mod}):
+                cap.start_browser()
+                self.assertIs(cap.page, fresh_page)
+                self.assertIn(("new_page", None), events)
+                # Closing when [closed_page, fresh_page] are present must park fresh_page on about:blank (open_count == 1)
+                cap.run_in_loop(cap._close_async(), timeout=5.0)
+                self.assertIn(("goto", "about:blank"), events)
+                self.assertFalse(fresh_page.is_closed())
+        finally:
+            cap.close()
+
+        # 2. Failed connect_over_cdp preserves underlying error + cdp_url
+        cap_fail = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9299"}, threading.Event())
+        try:
+            class _FailChromium:
+                async def connect_over_cdp(self, url: str):
+                    raise ConnectionRefusedError("ECONNREFUSED 127.0.0.1:9299")
+
+            class _FailPw:
+                chromium = _FailChromium()
+
+                async def stop(self):
+                    pass
+
+            class _FailAsyncPw:
+                async def start(self):
+                    return _FailPw()
+
+            fake_pw_mod2 = types.ModuleType("playwright.async_api")
+            fake_pw_mod2.async_playwright = lambda: _FailAsyncPw()  # type: ignore[attr-defined]
+            fake_pw_pkg2 = types.ModuleType("playwright")
+            fake_pw_pkg2.async_api = fake_pw_mod2  # type: ignore[attr-defined]
+
+            with mock.patch.dict(sys.modules, {"playwright": fake_pw_pkg2, "playwright.async_api": fake_pw_mod2}):
+                with self.assertRaises(CaptureException) as ctx:
+                    cap_fail.start_browser()
+                self.assertIn("http://127.0.0.1:9299", str(ctx.exception))
+                self.assertIn("ECONNREFUSED", str(ctx.exception))
+        finally:
+            cap_fail.close()
+
+        # 3. _execute_single_ok_task surfaces StartController device error and TaskExecutor-swallowed run() errors
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(configs_dir=Path(td) / "cfg", logs_dir=Path(td) / "logs")
+
+            class _FailStartCtrl:
+                _headless_last_device_error = ""
+
+                def do_start(self, task_obj, exit_after=False):
+                    self._headless_last_device_error = "Headless browser start/attach failed: ECONNREFUSED"
+                    return False
+
+            class _FakeTask:
+                def __init__(self, boom: Exception | None = None):
+                    self.name = "DailyTask"
+                    self.enabled = False
+                    self._boom = boom
+
+                def run(self):
+                    if self._boom is not None:
+                        raise self._boom
+
+            fake_ok_start_fail = types.SimpleNamespace(
+                exit_event=threading.Event(),
+                get_task=lambda sel: (_FakeTask(), False),
+                headless_app=types.SimpleNamespace(start_controller=_FailStartCtrl()),
+                task_executor=types.SimpleNamespace(current_task=None),
+            )
+            with self.assertRaises(RuntimeError) as start_ctx:
+                rt._execute_single_ok_task(fake_ok_start_fail, "DailyTask")
+            self.assertIn("ECONNREFUSED", str(start_ctx.exception))
+
+            # Simulate TaskExecutor swallowing task.run() exception and disabling task
+            task_boom = _FakeTask(boom=RuntimeError("tacet beacon locked"))
+
+            class _SwallowingStartCtrl:
+                _headless_last_device_error = ""
+
+                def do_start(self, task_obj, exit_after=False):
+                    task_obj.enabled = True
+                    try:
+                        task_obj.run()
+                    except Exception:
+                        task_obj.enabled = False
+                    return True
+
+            fake_ok_run_fail = types.SimpleNamespace(
+                exit_event=threading.Event(),
+                get_task=lambda sel: (task_boom, False),
+                headless_app=types.SimpleNamespace(start_controller=_SwallowingStartCtrl()),
+                task_executor=types.SimpleNamespace(current_task=None),
+            )
+            with self.assertRaises(RuntimeError) as run_ctx:
+                rt._execute_single_ok_task(fake_ok_run_fail, "DailyTask")
+            self.assertIn("tacet beacon locked", str(run_ctx.exception))
 
 
 if __name__ == "__main__":
