@@ -298,37 +298,38 @@ def install_hooks(
             logger.debug("Skipping BaseWWTask.wait_login hook: %s", e)
             installed["maintenance_wait_login"] = False
 
-    # 5. Optional rate-limited LLM Vision fallback on required FindFeature.wait_feature timeout
-    if llm_vision_getter is not None:
-        try:
-            from ok.feature.Box import Box
-            from ok.task.task import FindFeature
+    # 5. FindFeature.wait_feature: drop ambiguous 'team_close' in travel-vs-team waits
+    #    + optional rate-limited LLM Vision fallback on required timeouts
+    try:
+        from ok.feature.Box import Box
+        from ok.task.task import FindFeature
 
-            orig_wait_feature = _ORIGINALS.get((FindFeature, "wait_feature"), FindFeature.wait_feature)
+        orig_wait_feature = _ORIGINALS.get((FindFeature, "wait_feature"), FindFeature.wait_feature)
 
-            def _llm_enhanced_wait_feature(
-                self_ff: Any,
-                feature: Any,
-                horizontal_variance: float = 0,
-                vertical_variance: float = 0,
-                threshold: float = 0,
-                time_out: float = 0,
-                pre_action: Any = None,
-                post_action: Any = None,
-                use_gray_scale: bool = False,
-                box: Any = None,
-                raise_if_not_found: bool = False,
-                canny_lower: int = 0,
-                canny_higher: int = 0,
-                settle_time: float = -1,
-                frame_processor: Any = None,
-                target_height: int = 0,
-                **extra_kwargs: Any,
-            ) -> Any:
-                # First run native template matching without raising so we can offer LLM fallback once
-                found = orig_wait_feature(
+        def _enhanced_wait_feature(
+            self_ff: Any,
+            feature: Any,
+            horizontal_variance: float = 0,
+            vertical_variance: float = 0,
+            threshold: float = 0,
+            time_out: float = 0,
+            pre_action: Any = None,
+            post_action: Any = None,
+            use_gray_scale: bool = False,
+            box: Any = None,
+            raise_if_not_found: bool = False,
+            canny_lower: int = 0,
+            canny_higher: int = 0,
+            settle_time: float = -1,
+            frame_processor: Any = None,
+            target_height: int = 0,
+            **extra_kwargs: Any,
+        ) -> Any:
+            effective_feature = _sanitize_travel_or_team_features(feature)
+            if llm_vision_getter is None:
+                return orig_wait_feature(
                     self_ff,
-                    feature,
+                    effective_feature,
                     horizontal_variance=horizontal_variance,
                     vertical_variance=vertical_variance,
                     threshold=threshold,
@@ -337,7 +338,7 @@ def install_hooks(
                     post_action=post_action,
                     use_gray_scale=use_gray_scale,
                     box=box,
-                    raise_if_not_found=False,
+                    raise_if_not_found=raise_if_not_found,
                     canny_lower=canny_lower,
                     canny_higher=canny_higher,
                     settle_time=settle_time,
@@ -345,41 +346,66 @@ def install_hooks(
                     target_height=target_height,
                     **extra_kwargs,
                 )
-                if found is not None:
-                    return found
 
-                # Only invoke LLM fallback for required waits (raise_if_not_found=True).
-                # Optional probes (raise_if_not_found=False, e.g. gem_add_stamina, revive_confirm)
-                # expect None in the common case; an LLM false positive triggers wrong recovery clicks.
-                vision = llm_vision_getter()
-                if (
-                    raise_if_not_found
-                    and vision is not None
-                    and isinstance(feature, str)
-                    and time_out >= 1.0
-                ):
-                    fallback_box = _try_llm_locate_feature(
-                        self_ff,
-                        vision,
-                        feature,
-                        Box,
-                        search_box=box,
-                        horizontal_variance=horizontal_variance,
-                        vertical_variance=vertical_variance,
-                    )
-                    if fallback_box is not None:
-                        return fallback_box
+            # First run native template matching without raising so we can offer LLM fallback once
+            found = orig_wait_feature(
+                self_ff,
+                effective_feature,
+                horizontal_variance=horizontal_variance,
+                vertical_variance=vertical_variance,
+                threshold=threshold,
+                time_out=time_out,
+                pre_action=pre_action,
+                post_action=post_action,
+                use_gray_scale=use_gray_scale,
+                box=box,
+                raise_if_not_found=False,
+                canny_lower=canny_lower,
+                canny_higher=canny_higher,
+                settle_time=settle_time,
+                frame_processor=frame_processor,
+                target_height=target_height,
+                **extra_kwargs,
+            )
+            if found is not None:
+                return found
 
-                if raise_if_not_found:
-                    from ok.task.exceptions import CannotFindException
+            # Only invoke LLM fallback for required waits (raise_if_not_found=True).
+            # Optional probes (raise_if_not_found=False, e.g. gem_add_stamina, revive_confirm)
+            # expect None in the common case; an LLM false positive triggers wrong recovery clicks.
+            vision = llm_vision_getter()
+            if (
+                raise_if_not_found
+                and vision is not None
+                and isinstance(effective_feature, str)
+                and time_out >= 1.0
+            ):
+                fallback_box = _try_llm_locate_feature(
+                    self_ff,
+                    vision,
+                    effective_feature,
+                    Box,
+                    search_box=box,
+                    horizontal_variance=horizontal_variance,
+                    vertical_variance=vertical_variance,
+                )
+                if fallback_box is not None:
+                    return fallback_box
 
-                    raise CannotFindException(f"Cannot find feature: {feature}")
-                return None
+            if raise_if_not_found:
+                from ok.task.exceptions import CannotFindException
 
-            _patch(FindFeature, "wait_feature", _llm_enhanced_wait_feature)
+                raise CannotFindException(f"Cannot find feature: {effective_feature}")
+            return None
+
+        _patch(FindFeature, "wait_feature", _enhanced_wait_feature)
+        installed["travel_or_team_screen_guard"] = True
+        if llm_vision_getter is not None:
             installed["llm_wait_feature"] = True
-        except Exception as e:
-            logger.debug("Skipping FindFeature.wait_feature hook: %s", e)
+    except Exception as e:
+        logger.debug("Skipping FindFeature.wait_feature hook: %s", e)
+        installed["travel_or_team_screen_guard"] = False
+        if llm_vision_getter is not None:
             installed["llm_wait_feature"] = False
 
     # 6. BaseWWTask.walk_to_treasure guard: skip/recover when stamina claim dialog is already open
@@ -440,6 +466,29 @@ def install_hooks(
                             sleep_fn(0.5)
                         return None
                     # One final full retry after stepping back so treasure_icon is back in front
+                    try:
+                        return orig_walk_to_treasure(self_task, *args, **kwargs)
+                    except Exception as retry_err:
+                        if _is_unrecoverable_task_error(retry_err):
+                            raise
+                        _refresh_task_frame(self_task)
+                        if _task_has_claim_stamina(self_task):
+                            return None
+                        raise
+                # Recover when treasure_icon is off to the side / behind the exit portal causing
+                # do_walk_to_box to time out (WaitFailedException or 'can not walk to treasure!').
+                err_name = type(err).__name__
+                if (
+                    err_name == "WaitFailedException"
+                    or "can not walk to treasure" in str(err).lower()
+                ) and _task_in_team_and_world(self_task) and not _task_in_combat(self_task):
+                    logger.warning(
+                        "walk_to_treasure failed (%s: %s) while out of combat; recentering camera and retrying once.",
+                        err_name,
+                        err,
+                    )
+                    _task_log_info(self_task, "walk_to_treasure stalled; re-orienting camera and retrying once")
+                    _reorient_toward_treasure(self_task)
                     try:
                         return orig_walk_to_treasure(self_task, *args, **kwargs)
                     except Exception as retry_err:
@@ -589,7 +638,8 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.ensure_main hook: %s", e)
         installed["cloud_ensure_main_timeout"] = False
 
-    # 10. BaseWWTask.is_main guard: confirm accidental story-skip dialogs ("是否确认跳过？") instead of ESC looping
+    # 10. BaseWWTask.is_main guard: confirm accidental story-skip dialogs ("是否确认跳过？")
+    #     and recover when cloud WebRTC stream drops back to the Kuro Cloud web lobby ("进入游戏")
     try:
         from src.task.BaseWWTask import BaseWWTask
 
@@ -597,18 +647,32 @@ def install_hooks(
 
         def _skip_dialog_aware_is_main(self_task: Any, *args: Any, **kwargs: Any) -> Any:
             esc = kwargs.get("esc", args[0] if args else True)
-            if esc and not _task_in_team_and_world(self_task):
-                click_skip = getattr(self_task, "click_skip_dialog_confirm", None)
-                if callable(click_skip):
-                    try:
-                        if click_skip():
-                            logger.info("Confirmed story-skip dialog inside is_main().")
-                            _task_log_info(self_task, "confirmed story-skip dialog inside is_main")
-                            return False
-                    except Exception as err:
-                        if _is_unrecoverable_task_error(err):
-                            raise
-                        logger.debug("click_skip_dialog_confirm inside is_main failed: %s", err)
+            if not _task_in_team_and_world(self_task):
+                is_browser = getattr(self_task, "is_browser", None)
+                if (
+                    callable(is_browser)
+                    and is_browser()
+                    and getattr(self_task, "logged_in", False)
+                    and _is_cloud_web_lobby(self_task)
+                ):
+                    logger.warning(
+                        "Cloud game disconnected back to web lobby while logged_in=True; "
+                        "resetting logged_in=False so wait_login() can re-enter game."
+                    )
+                    _task_log_info(self_task, "cloud lobby detected mid-task; resetting logged_in to re-enter")
+                    self_task.logged_in = False
+                if esc:
+                    click_skip = getattr(self_task, "click_skip_dialog_confirm", None)
+                    if callable(click_skip):
+                        try:
+                            if click_skip():
+                                logger.info("Confirmed story-skip dialog inside is_main().")
+                                _task_log_info(self_task, "confirmed story-skip dialog inside is_main")
+                                return False
+                        except Exception as err:
+                            if _is_unrecoverable_task_error(err):
+                                raise
+                            logger.debug("click_skip_dialog_confirm inside is_main failed: %s", err)
             return orig_is_main(self_task, *args, **kwargs)
 
         _patch(BaseWWTask, "is_main", _skip_dialog_aware_is_main)
@@ -617,7 +681,7 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.is_main hook: %s", e)
         installed["is_main_skip_dialog_confirm"] = False
 
-    # 11. BaseWWTask.pick_f & esc_cancel guard: retry dropped F before claim and never crash esc_cancel in world
+    # 11. BaseWWTask.pick_f & esc_cancel guard: recover overshot/dropped F before claim and never crash esc_cancel in world
     try:
         from src.task.BaseWWTask import BaseWWTask
 
@@ -628,20 +692,60 @@ def install_hooks(
             res = orig_pick_f(self_task, *args, **kwargs)
             handle_claim = kwargs.get("handle_claim", args[0] if args else True)
             is_browser = getattr(self_task, "is_browser", None)
-            if handle_claim is False and callable(is_browser) and is_browser():
+            if (
+                handle_claim is False
+                and callable(is_browser)
+                and is_browser()
+                and not getattr(self_task, "_in_combat", False)
+                and not getattr(self_task, "_capture_mode", False)
+            ):
                 _refresh_task_frame(self_task)
                 if not _task_has_claim_stamina(self_task):
                     sleep_fn = getattr(self_task, "sleep", None)
                     if callable(sleep_fn):
-                        sleep_fn(0.8)
+                        sleep_fn(0.6)
                     _refresh_task_frame(self_task)
+                    send_key = getattr(self_task, "send_key", None)
                     if not _task_has_claim_stamina(self_task) and _task_has_f_prompt(self_task):
                         logger.info("Retrying F press for stamina claim prompt in cloud browser mode.")
                         _task_log_info(self_task, "retrying F press to open stamina claim dialog")
-                        send_key = getattr(self_task, "send_key", None)
                         if callable(send_key):
                             send_key("f", after_sleep=1.2)
-                            return True
+                            _refresh_task_frame(self_task)
+                            if _task_has_claim_stamina(self_task):
+                                return True
+                    # Character inertia often drifts 1 step past the Tacet flower after walk_until_f,
+                    # hiding the F prompt before pick_f() runs. Step back onto F and press it so
+                    # TacetTask does not loop back into combat_once(200s) with all enemies already dead.
+                    if (
+                        not _task_has_claim_stamina(self_task)
+                        and not _task_has_f_prompt(self_task)
+                        and _task_in_team_and_world(self_task)
+                    ):
+                        walk_until_f = getattr(self_task, "walk_until_f", None)
+                        if callable(walk_until_f):
+                            logger.info(
+                                "F prompt vanished before pick_f(handle_claim=False); stepping back to recover F."
+                            )
+                            _task_log_info(self_task, "pick_f missed F due to inertia; backing up to press F")
+                            try:
+                                found_f = bool(
+                                    walk_until_f(
+                                        direction="w",
+                                        time_out=2,
+                                        backward_time=1.8,
+                                        raise_if_not_found=False,
+                                    )
+                                )
+                            except Exception as rec_err:
+                                if _is_unrecoverable_task_error(rec_err):
+                                    raise
+                                found_f = False
+                            _refresh_task_frame(self_task)
+                            if not _task_has_claim_stamina(self_task) and (found_f or _task_has_f_prompt(self_task)):
+                                if callable(send_key):
+                                    send_key("f", after_sleep=1.2)
+                                    return True
             return res
 
         def _safe_esc_cancel(self_task: Any, *args: Any, **kwargs: Any) -> Any:
@@ -785,6 +889,121 @@ def install_hooks(
         logger.debug("Skipping BaseWWTask.click_team_challenge hook: %s", e)
         installed["team_challenge_beacon_hint"] = False
 
+    # 14. TacetTask.clear_tacet_and_reach_reward guard: skip combat_once(200s) when reward flower already spawned
+    try:
+        from src.task.TacetTask import TacetTask
+
+        orig_clear_tacet = _ORIGINALS.get(
+            (TacetTask, "clear_tacet_and_reach_reward"), TacetTask.clear_tacet_and_reach_reward
+        )
+
+        def _reward_aware_clear_tacet(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            _refresh_task_frame(self_task)
+            if _task_has_claim_stamina(self_task):
+                logger.info("Tacet stamina claim dialog already open; skipping combat and walk_to_treasure.")
+                _task_log_info(self_task, "claim dialog already open, skipping combat_once")
+                return None
+            if (
+                _task_in_team_and_world(self_task)
+                and not _task_in_combat(self_task)
+                and (_task_find_treasure_icon(self_task) is not None or _task_has_claim_f_prompt(self_task))
+            ):
+                logger.info(
+                    "Tacet reward flower already spawned with no active combat; skipping combat_once and walking directly to treasure."
+                )
+                _task_log_info(self_task, "tacet treasure already spawned, skipping combat_once")
+                return self_task.walk_to_treasure()
+            return orig_clear_tacet(self_task, *args, **kwargs)
+
+        _patch(TacetTask, "clear_tacet_and_reach_reward", _reward_aware_clear_tacet)
+        installed["tacet_clear_skip_dead_combat"] = True
+    except Exception as e:
+        logger.debug("Skipping TacetTask.clear_tacet_and_reach_reward hook: %s", e)
+        installed["tacet_clear_skip_dead_combat"] = False
+
+    # 15. BaseWWTask.esc_world_confirm guard: focus + retry ESC / exit icon in cloud browser mode
+    try:
+        from src.task.BaseWWTask import BaseWWTask
+
+        orig_esc_world_confirm = _ORIGINALS.get((BaseWWTask, "esc_world_confirm"), BaseWWTask.esc_world_confirm)
+
+        def _cloud_safe_esc_world_confirm(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            is_browser = getattr(self_task, "is_browser", None)
+            send_esc = kwargs.get("send_esc", args[0] if args else True)
+            if not (callable(is_browser) and is_browser() and send_esc):
+                return orig_esc_world_confirm(self_task, *args, **kwargs)
+
+            confirm_features = [
+                "confirm_btn_hcenter_vcenter",
+                "confirm_btn_highlight_hcenter_vcenter",
+            ]
+            find_one = getattr(self_task, "find_one", None)
+            send_key = getattr(self_task, "send_key", None)
+            click_fn = getattr(self_task, "click", None)
+            sleep_fn = getattr(self_task, "sleep", None)
+
+            def _find_confirm() -> Any:
+                if not callable(find_one):
+                    return None
+                try:
+                    return find_one(confirm_features)
+                except Exception as err:
+                    if _is_unrecoverable_task_error(err):
+                        raise
+                    return None
+
+            for attempt in range(3):
+                _refresh_task_frame(self_task)
+                if _task_in_team_and_world(self_task) and not _task_in_realm(self_task):
+                    logger.info("esc_world_confirm: already exited realm to overworld.")
+                    return None
+
+                confirm = _find_confirm()
+                if confirm is None:
+                    _focus_cloud_game_surface(self_task)
+                    clicked_exit_icon = False
+                    if attempt == 2 and callable(find_one) and callable(click_fn):
+                        try:
+                            exit_icon = find_one("illusive_realm_exit")
+                        except Exception as err:
+                            if _is_unrecoverable_task_error(err):
+                                raise
+                            exit_icon = None
+                        if exit_icon is not None:
+                            logger.info("esc_world_confirm: clicking illusive_realm_exit fallback icon.")
+                            _task_log_info(self_task, "esc_world_confirm clicking exit icon fallback")
+                            click_fn(exit_icon, after_sleep=1.5)
+                            clicked_exit_icon = True
+                    if not clicked_exit_icon and callable(send_key):
+                        send_key("esc", after_sleep=1.5)
+
+                    # Poll up to ~2.4s for the exit confirmation modal to appear over cloud RTT
+                    for _ in range(6):
+                        _refresh_task_frame(self_task)
+                        confirm = _find_confirm()
+                        if confirm is not None:
+                            break
+                        if _task_in_team_and_world(self_task) and not _task_in_realm(self_task):
+                            return None
+                        if callable(sleep_fn):
+                            sleep_fn(0.4)
+
+                if confirm is not None:
+                    if callable(click_fn):
+                        click_fn(confirm, after_sleep=2)
+                    wait_world = getattr(self_task, "wait_in_team_and_world", None)
+                    if callable(wait_world):
+                        wait_world(time_out=120)
+                    return None
+
+            return orig_esc_world_confirm(self_task, send_esc=False)
+
+        _patch(BaseWWTask, "esc_world_confirm", _cloud_safe_esc_world_confirm)
+        installed["cloud_esc_world_confirm_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.esc_world_confirm hook: %s", e)
+        installed["cloud_esc_world_confirm_guard"] = False
+
     _ACTIVE = True
     logger.info("Installed headless cloud runtime hooks: %s", installed)
     return installed
@@ -903,17 +1122,7 @@ def _detect_locked_beacon_hint(task_obj: Any) -> str:
 
 
 def _focus_cloud_game_surface(task_obj: Any) -> bool:
-    cap = None
-    dm = getattr(getattr(task_obj, "executor", None), "device_manager", None)
-    if dm is not None:
-        cap = getattr(dm, "capture_method", None)
-    if cap is None:
-        try:
-            from ok import og
-
-            cap = getattr(getattr(og, "device_manager", None), "capture_method", None)
-        except Exception:
-            cap = None
+    cap = _get_headless_capture(task_obj)
     focus_fn = getattr(cap, "focus_game_surface", None)
     if callable(focus_fn):
         try:
@@ -921,6 +1130,154 @@ def _focus_cloud_game_surface(task_obj: Any) -> bool:
         except Exception as e:
             logger.debug("focus_game_surface failed: %s", e)
     return False
+
+
+def _get_headless_capture(task_obj: Any) -> Any:
+    dm = getattr(getattr(task_obj, "executor", None), "device_manager", None)
+    cap = getattr(dm, "capture_method", None)
+    if cap is not None:
+        return cap
+    try:
+        from ok import og
+
+        return getattr(getattr(og, "device_manager", None), "capture_method", None)
+    except Exception:
+        return None
+
+
+def _sanitize_travel_or_team_features(feature: Any) -> Any:
+    """Drop ambiguous 'team_close' ('X') when waiting for map travel vs team-challenge screens."""
+    if isinstance(feature, (list, tuple)):
+        names = [f.value if hasattr(f, "value") else f for f in feature]
+        if (
+            "team_close" in names
+            and "team_start_challenge" in names
+            and any(t in names for t in ("gray_teleport", "fast_travel_custom", "remove_custom"))
+        ):
+            filtered = [f for f in feature if (f.value if hasattr(f, "value") else f) != "team_close"]
+            return type(feature)(filtered)
+    return feature
+
+
+def _task_in_combat(task_obj: Any) -> bool:
+    checker = getattr(task_obj, "in_combat", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker())
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        logger.debug("in_combat check failed: %s", err)
+        return False
+
+
+def _task_in_realm(task_obj: Any) -> bool:
+    checker = getattr(task_obj, "in_realm", None)
+    if not callable(checker):
+        return True
+    try:
+        return bool(checker())
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        return True
+
+
+def _task_find_treasure_icon(task_obj: Any) -> Any:
+    finder = getattr(task_obj, "find_treasure_icon", None)
+    if not callable(finder):
+        return None
+    try:
+        return finder()
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        logger.debug("find_treasure_icon check failed: %s", err)
+        return None
+
+
+def _task_has_claim_f_prompt(task_obj: Any) -> bool:
+    find_claim = getattr(task_obj, "find_f_with_claim_text", None)
+    if not callable(find_claim):
+        return False
+    try:
+        return bool(find_claim())
+    except Exception as err:
+        if _is_unrecoverable_task_error(err):
+            raise
+        return False
+
+
+def _reorient_toward_treasure(task_obj: Any) -> None:
+    """Step slightly toward/away from an off-axis treasure icon and recenter camera before retry."""
+    send_key = getattr(task_obj, "send_key", None)
+    center_camera = getattr(task_obj, "center_camera", None)
+    icon = _task_find_treasure_icon(task_obj)
+    direction = "s"
+    down_time = 0.4
+    if icon is not None:
+        try:
+            cx = float(icon.center()[0]) if callable(getattr(icon, "center", None)) else float(icon.x)
+            width = float(getattr(task_obj, "width", 1920) or 1920)
+            if cx < width * 0.42:
+                direction = "a"
+                down_time = 0.3
+            elif cx > width * 0.58:
+                direction = "d"
+                down_time = 0.3
+        except Exception:
+            pass
+    if callable(send_key):
+        try:
+            send_key(direction, down_time=down_time, after_sleep=0.4)
+        except TypeError:
+            send_key(direction, after_sleep=0.4)
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+    if callable(center_camera):
+        try:
+            center_camera()
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+
+
+_CLOUD_LOBBY_TEXT_HINTS = (
+    "进入游戏",
+    "开始游戏",
+    "立即畅玩",
+    "免费时长",
+    "通行证id",
+    "正在享受畅玩",
+)
+
+
+def _is_cloud_web_lobby(task_obj: Any) -> bool:
+    """Return True when the headless browser has dropped from WebRTC video back to the Kuro Cloud lobby."""
+    cap = _get_headless_capture(task_obj)
+    if cap is None:
+        return False
+    connected_fn = getattr(cap, "connected", None)
+    if callable(connected_fn) and not connected_fn():
+        return False
+    has_video_fn = getattr(cap, "has_live_webrtc_video", None)
+    if not callable(has_video_fn):
+        return False
+    try:
+        if has_video_fn():
+            return False
+    except Exception:
+        return False
+    url_fn = getattr(cap, "get_current_url", None)
+    url = str(url_fn() if callable(url_fn) else "").lower()
+    if url and "mc.kurogames.com/cloud" not in url:
+        return False
+    text_fn = getattr(cap, "get_visible_text", None)
+    visible = str(text_fn() if callable(text_fn) else "")
+    lowered = visible.lower()
+    return any(hint in lowered or hint in visible for hint in _CLOUD_LOBBY_TEXT_HINTS)
 
 
 def _reset_stale_combat_state(task_obj: Any, reason: str) -> None:

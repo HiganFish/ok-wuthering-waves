@@ -2554,6 +2554,323 @@ class TestTaskReliabilityHooks(unittest.TestCase):
         for name, orig_fn in originals.items():
             self.assertIs(getattr(_FakeBaseWWTask, name), orig_fn)
 
+    def test_dec15_log_fixes_tacet_inertia_dead_combat_reorient_esc_world_lobby_and_team_close(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from plugins.headless_cloud import hooks
+
+        class WaitFailedException(Exception):
+            pass
+
+        class _FakeCapture:
+            def __init__(self, *, live_video=True, url="https://mc.kurogames.com/cloud/#/", text=""):
+                self._live_video = live_video
+                self._url = url
+                self._text = text
+                self.focus_calls = 0
+
+            def connected(self):
+                return True
+
+            def has_live_webrtc_video(self):
+                return self._live_video
+
+            def get_current_url(self):
+                return self._url
+
+            def get_visible_text(self):
+                return self._text
+
+            def focus_game_surface(self):
+                self.focus_calls += 1
+                return True
+
+        class _FakeBox:
+            def __init__(self, x, y, w=40, h=40, name="box"):
+                self.x = x
+                self.y = y
+                self.width = w
+                self.height = h
+                self.name = name
+
+            def center(self):
+                return (self.x + self.width / 2, self.y + self.height / 2)
+
+        class _FakeFindFeature:
+            def __init__(self):
+                self.seen_features = []
+
+            def wait_feature(self, feature, **kwargs):
+                self.seen_features.append(feature)
+                return _FakeBox(0, 0, name="gray_teleport")
+
+        class _FakeBaseWWTask:
+            def __init__(self, *, browser=True, capture=None):
+                self._browser = browser
+                self.width = 1920
+                self.logged_in = True
+                self._in_combat = False
+                self._capture_mode = False
+                self.in_world = True
+                self.realm = True
+                self.claim_open = False
+                self.f_prompt = False
+                self.treasure_box = None
+                self.confirm_appears_on_attempt = 99
+                self.esc_attempts = 0
+                self.exit_icon_opens_confirm = False
+                self.confirm_visible = False
+                self.walk_calls = 0
+                self.walk_fail_once_exc = None
+                self.events = []
+                self.executor = type(
+                    "Exec",
+                    (),
+                    {"device_manager": type("DM", (), {"capture_method": capture})()},
+                )()
+
+            def is_browser(self):
+                return self._browser
+
+            def next_frame(self):
+                pass
+
+            def sleep(self, sec):
+                self.events.append(("sleep", sec))
+
+            def log_info(self, msg):
+                self.events.append(("log_info", msg))
+
+            def in_team_and_world(self):
+                return self.in_world
+
+            def in_combat(self):
+                return self._in_combat
+
+            def in_realm(self):
+                return self.realm
+
+            def has_claim_stamina(self):
+                return self.claim_open
+
+            def find_treasure_icon(self):
+                return self.treasure_box
+
+            def find_f_with_claim_text(self):
+                return self.f_prompt
+
+            def find_one(self, name, **kw):
+                if isinstance(name, list) and "confirm_btn_hcenter_vcenter" in name:
+                    return _FakeBox(1400, 660, name="confirm") if self.confirm_visible else None
+                if name == "illusive_realm_exit":
+                    return _FakeBox(20, 20, name="exit_icon") if self.exit_icon_opens_confirm else None
+                if name == "pick_up_f_hcenter_vcenter":
+                    return self.f_prompt
+                return None
+
+            def send_key(self, key, down_time=0, after_sleep=0):
+                self.events.append(("send_key", key, down_time, after_sleep))
+                if key == "f" and self.f_prompt:
+                    self.claim_open = True
+                    self.f_prompt = False
+                elif key == "esc":
+                    self.esc_attempts += 1
+                    if self.esc_attempts >= self.confirm_appears_on_attempt:
+                        self.confirm_visible = True
+
+            def click(self, target, after_sleep=0):
+                self.events.append(("click", getattr(target, "name", target), after_sleep))
+                if getattr(target, "name", None) == "exit_icon" and self.exit_icon_opens_confirm:
+                    self.confirm_visible = True
+                elif getattr(target, "name", None) == "confirm":
+                    self.confirm_visible = False
+                    self.realm = False
+
+            def center_camera(self):
+                self.events.append(("center_camera",))
+
+            def wait_in_team_and_world(self, time_out=120):
+                self.events.append(("wait_in_team_and_world", time_out))
+                return True
+
+            def walk_until_f(self, direction="w", time_out=1, raise_if_not_found=True, backward_time=0, **kw):
+                self.events.append(("walk_until_f", direction, time_out, backward_time, raise_if_not_found))
+                if backward_time > 0:
+                    self.f_prompt = True
+                    return True
+                return False
+
+            def walk_to_treasure(self, send_f=True, raise_if_not_found=True):
+                self.walk_calls += 1
+                if self.walk_calls == 1 and self.walk_fail_once_exc is not None:
+                    raise self.walk_fail_once_exc
+                return "walked"
+
+            def pick_f(self, handle_claim=True):
+                self.events.append(("orig_pick_f", handle_claim))
+                return None
+
+            def esc_cancel(self, send_esc=True):
+                return None
+
+            def esc_world_confirm(self, send_esc=True):
+                self.events.append(("orig_esc_world_confirm", send_esc))
+                return "orig_esc"
+
+            def is_main(self, esc=True):
+                self.events.append(("orig_is_main", esc, self.logged_in))
+                return False
+
+            def openF2Book(self, feature="gray_book_all_monsters"):
+                return None
+
+            def walk_find_echo(self, backward_time=1, time_out=3):
+                return None
+
+            def yolo_find_echo(self, use_color=False, turn=True, update_function=None, time_out=8, threshold=0.5):
+                return False, False
+
+            def ensure_main(self, esc=True, time_out=30):
+                return None
+
+            def handle_monthly_card(self):
+                return False
+
+            def click_team_challenge(self):
+                return None
+
+        class _FakeTacetTask(_FakeBaseWWTask):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.orig_clear_calls = 0
+
+            def clear_tacet_and_reach_reward(self):
+                self.orig_clear_calls += 1
+                return "orig_combat_and_walk"
+
+        fake_src = types.ModuleType("src")
+        fake_src_task = types.ModuleType("src.task")
+        fake_base_mod = types.ModuleType("src.task.BaseWWTask")
+        fake_base_mod.BaseWWTask = _FakeBaseWWTask
+        fake_tacet_mod = types.ModuleType("src.task.TacetTask")
+        fake_tacet_mod.TacetTask = _FakeTacetTask
+        fake_ok = types.ModuleType("ok")
+        fake_ok_feature = types.ModuleType("ok.feature")
+        fake_ok_feature_box = types.ModuleType("ok.feature.Box")
+        fake_ok_feature_box.Box = _FakeBox
+        fake_ok_task = types.ModuleType("ok.task")
+        fake_ok_task_task = types.ModuleType("ok.task.task")
+        fake_ok_task_task.FindFeature = _FakeFindFeature
+
+        origs = {
+            (_FakeBaseWWTask, "pick_f"): _FakeBaseWWTask.pick_f,
+            (_FakeBaseWWTask, "walk_to_treasure"): _FakeBaseWWTask.walk_to_treasure,
+            (_FakeBaseWWTask, "esc_world_confirm"): _FakeBaseWWTask.esc_world_confirm,
+            (_FakeBaseWWTask, "is_main"): _FakeBaseWWTask.is_main,
+            (_FakeTacetTask, "clear_tacet_and_reach_reward"): _FakeTacetTask.clear_tacet_and_reach_reward,
+            (_FakeFindFeature, "wait_feature"): _FakeFindFeature.wait_feature,
+        }
+
+        with patch.dict(
+            sys.modules,
+            {
+                "src": fake_src,
+                "src.task": fake_src_task,
+                "src.task.BaseWWTask": fake_base_mod,
+                "src.task.TacetTask": fake_tacet_mod,
+                "ok": fake_ok,
+                "ok.feature": fake_ok_feature,
+                "ok.feature.Box": fake_ok_feature_box,
+                "ok.task": fake_ok_task,
+                "ok.task.task": fake_ok_task_task,
+            },
+        ):
+            try:
+                installed = hooks.install_hooks()
+                self.assertTrue(installed.get("travel_or_team_screen_guard"))
+                self.assertTrue(installed.get("tacet_clear_skip_dead_combat"))
+                self.assertTrue(installed.get("cloud_esc_world_confirm_guard"))
+
+                # 1. pick_f(handle_claim=False) recovers when character inertia drifted past F
+                t_pick = _FakeBaseWWTask(browser=True)
+                t_pick.f_prompt = False
+                self.assertTrue(t_pick.pick_f(handle_claim=False))
+                self.assertTrue(t_pick.claim_open)
+                self.assertIn(("walk_until_f", "w", 2, 1.8, False), t_pick.events)
+                # Must NOT run inertia recovery during active combat / NightmareNest capture mode
+                t_combat_pick = _FakeBaseWWTask(browser=True)
+                t_combat_pick._capture_mode = True
+                t_combat_pick.f_prompt = False
+                self.assertIsNone(t_combat_pick.pick_f(handle_claim=False))
+                self.assertEqual([e for e in t_combat_pick.events if e[0] == "walk_until_f"], [])
+
+                # 2. TacetTask.clear_tacet_and_reach_reward skips combat_once(200s) when treasure already spawned
+                t_tacet = _FakeTacetTask(browser=True)
+                t_tacet.treasure_box = _FakeBox(400, 500, name="treasure_icon")
+                self.assertEqual(t_tacet.clear_tacet_and_reach_reward(), "walked")
+                self.assertEqual(t_tacet.orig_clear_calls, 0)
+                self.assertEqual(t_tacet.walk_calls, 1)
+                # When no treasure is present, normal combat runs
+                t_tacet2 = _FakeTacetTask(browser=True)
+                self.assertEqual(t_tacet2.clear_tacet_and_reach_reward(), "orig_combat_and_walk")
+                self.assertEqual(t_tacet2.orig_clear_calls, 1)
+
+                # 3. walk_to_treasure re-orients and retries once on 'can not walk to treasure!' / WaitFailedException
+                t_walk = _FakeBaseWWTask(browser=True)
+                t_walk.treasure_box = _FakeBox(350, 520, name="treasure_icon")  # left of screen -> tap 'a'
+                t_walk.walk_fail_once_exc = Exception("can not walk to treasure!")
+                self.assertEqual(t_walk.walk_to_treasure(), "walked")
+                self.assertEqual(t_walk.walk_calls, 2)
+                self.assertIn(("send_key", "a", 0.3, 0.4), t_walk.events)
+                self.assertIn(("center_camera",), t_walk.events)
+                # If still in combat, WaitFailedException must propagate untouched so TacetTask resumes fighting
+                t_walk_combat = _FakeBaseWWTask(browser=True)
+                t_walk_combat._in_combat = True
+                t_walk_combat.walk_fail_once_exc = WaitFailedException()
+                with self.assertRaises(WaitFailedException):
+                    t_walk_combat.walk_to_treasure()
+
+                # 4. esc_world_confirm retries ESC with focus and falls back to illusive_realm_exit icon
+                cap_esc = _FakeCapture(live_video=True)
+                t_esc = _FakeBaseWWTask(browser=True, capture=cap_esc)
+                t_esc.confirm_appears_on_attempt = 99
+                t_esc.exit_icon_opens_confirm = True
+                self.assertIsNone(t_esc.esc_world_confirm())
+                self.assertGreaterEqual(cap_esc.focus_calls, 3)
+                self.assertIn(("click", "exit_icon", 1.5), t_esc.events)
+                self.assertIn(("click", "confirm", 2), t_esc.events)
+                self.assertIn(("wait_in_team_and_world", 120), t_esc.events)
+
+                # 5. is_main detects cloud web lobby drop (WebRTC gone + '进入游戏') and resets logged_in=False
+                cap_lobby = _FakeCapture(live_video=False, text="通行证ID:52296 免费时长600分钟 进入游戏")
+                t_lobby = _FakeBaseWWTask(browser=True, capture=cap_lobby)
+                t_lobby.in_world = False
+                t_lobby.logged_in = True
+                t_lobby.is_main(esc=True)
+                self.assertFalse(t_lobby.logged_in)
+                self.assertIn(("orig_is_main", True, False), t_lobby.events)
+
+                # 6. FindFeature.wait_feature strips ambiguous 'team_close' only in travel-vs-team waits
+                ff = _FakeFindFeature()
+                ff.wait_feature(
+                    ["fast_travel_custom", "gray_teleport", "remove_custom", "team_start_challenge", "team_close"],
+                    time_out=10,
+                    raise_if_not_found=True,
+                )
+                self.assertEqual(
+                    ff.seen_features[-1],
+                    ["fast_travel_custom", "gray_teleport", "remove_custom", "team_start_challenge"],
+                )
+                # Standalone 'team_close' is untouched
+                ff.wait_feature("team_close", time_out=3)
+                self.assertEqual(ff.seen_features[-1], "team_close")
+            finally:
+                hooks.uninstall_hooks()
+
+        for (cls, attr), orig_fn in origs.items():
+            self.assertIs(getattr(cls, attr), orig_fn)
+
 
 class TestCloudGameManagerIntegrationFixes(unittest.TestCase):
     def test_sanitize_account_tag_ascii_contract(self):
