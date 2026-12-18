@@ -4293,5 +4293,329 @@ class TestCloudGameManagerIntegrationFixes(unittest.TestCase):
         self.assertIn("proc_terminate", term_events)
 
 
+class TestCloudQuotaAndWeeklyGardenDisable(unittest.TestCase):
+    def test_parse_cloud_quota_from_text_all_cases(self):
+        from datetime import date, timedelta
+        from plugins.headless_cloud.kuro_cloud import parse_cloud_quota_from_text
+
+        # 1. Active pass with days left + free & paid minutes
+        q1 = parse_cloud_quota_from_text("尊享畅玩卡 剩余18天\n免费时长 120分钟\n付费时长 5分钟")
+        self.assertTrue(q1["supported"])
+        self.assertTrue(q1["checked"])
+        self.assertIs(q1["has_pass"], True)
+        self.assertEqual(q1["pass_name"], "尊享畅玩卡")
+        self.assertEqual(q1["pass_days_left"], 18)
+        self.assertEqual(q1["pass_expire_text"], "剩余18天")
+        self.assertEqual(q1["free_minutes"], 120)
+        self.assertEqual(q1["paid_minutes"], 5)
+        self.assertEqual(q1["remaining_minutes"], 125)
+        self.assertEqual(q1["remaining_text"], "2小时5分钟")
+        self.assertIs(q1["can_play"], True)
+        self.assertIs(q1["exhausted"], False)
+
+        # 2. Future expire date YYYY-MM-DD
+        future_day = (date.today() + timedelta(days=10)).isoformat()
+        q_date = parse_cloud_quota_from_text(f"畅玩卡 有效期至 {future_day}\n剩余时长 02:05:00")
+        self.assertIs(q_date["has_pass"], True)
+        self.assertEqual(q_date["pass_days_left"], 10)
+        self.assertEqual(q_date["remaining_minutes"], 125)
+        self.assertIs(q_date["exhausted"], False)
+
+        # 3. No pass + free/paid minutes -> can_play=True, exhausted=False
+        q2 = parse_cloud_quota_from_text("畅玩卡 未开通\n免费时长 30分钟\n付费时长 15分钟")
+        self.assertTrue(q2["checked"])
+        self.assertIs(q2["has_pass"], False)
+        self.assertEqual(q2["free_minutes"], 30)
+        self.assertEqual(q2["paid_minutes"], 15)
+        self.assertEqual(q2["remaining_minutes"], 45)
+        self.assertEqual(q2["remaining_text"], "45分钟")
+        self.assertIs(q2["can_play"], True)
+        self.assertIs(q2["exhausted"], False)
+
+        # 4. No pass + 0 minutes -> exhausted=True
+        q3 = parse_cloud_quota_from_text("立即开通畅玩卡\n免费时长 0分钟\n付费时长 0分钟")
+        self.assertTrue(q3["checked"])
+        self.assertIs(q3["has_pass"], False)
+        self.assertEqual(q3["remaining_minutes"], 0)
+        self.assertEqual(q3["remaining_text"], "0分钟")
+        self.assertIs(q3["can_play"], False)
+        self.assertIs(q3["exhausted"], True)
+
+        # 5. Zero-false-positive: 0 minutes with unknown pass status must NOT set exhausted=True
+        q_unknown_pass = parse_cloud_quota_from_text("免费时长 0分钟")
+        self.assertTrue(q_unknown_pass["checked"])
+        self.assertIsNone(q_unknown_pass["has_pass"])
+        self.assertEqual(q_unknown_pass["remaining_minutes"], 0)
+        self.assertIs(q_unknown_pass["exhausted"], False)
+
+        # 6. Zero-false-positive: promo copy "开通畅玩卡 30天仅需30元" must NOT set has_pass=True
+        q_promo = parse_cloud_quota_from_text("开通畅玩卡 30天仅需30元\n剩余时长 00:00:30")
+        self.assertIs(q_promo["has_pass"], False)
+        self.assertEqual(q_promo["remaining_minutes"], 1)  # 30s > 0 -> never 0
+        self.assertIs(q_promo["exhausted"], False)
+
+        # 7. Explicit zero-duration modal -> exhausted=True
+        q4 = parse_cloud_quota_from_text("提示：当前云游戏时长不足，请购买时长后继续游玩")
+        self.assertTrue(q4["checked"])
+        self.assertIs(q4["exhausted"], True)
+        self.assertIs(q4["can_play"], False)
+
+        # 8. Active pass + "免费时长已用完" must NOT falsely mark exhausted
+        q_pass_free_done = parse_cloud_quota_from_text("畅玩卡 剩余5天 免费时长已用完")
+        self.assertIs(q_pass_free_done["has_pass"], True)
+        self.assertIs(q_pass_free_done["exhausted"], False)
+        self.assertIs(q_pass_free_done["can_play"], True)
+
+        # 9. Unparseable / empty text -> checked=False, exhausted=False
+        for raw in ("", "   ", "云·鸣潮 加载中... 开始游戏"):
+            q_empty = parse_cloud_quota_from_text(raw)
+            self.assertTrue(q_empty["supported"])
+            self.assertIs(q_empty["checked"], False)
+            self.assertIsNone(q_empty["has_pass"])
+            self.assertIsNone(q_empty["remaining_minutes"])
+            self.assertIs(q_empty["exhausted"], False)
+
+    def test_login_status_cloud_status_and_task_status_expose_cloud_quota(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td) / "configs",
+                logs_dir=Path(td) / "logs",
+            )
+            cap = _FakeCapture(
+                visible_text="云·鸣潮\n畅玩卡 剩余18天\n免费时长 120分钟\n付费时长 5分钟\n进入游戏",
+            )
+            cap.auth_signals.update({"has_sdk_token": True, "has_token": True, "cuid": "u123"})
+            rt._browser_capture = cap  # type: ignore[assignment]
+            rt._login_browser_capture = cap  # type: ignore[assignment]
+            api = HeadlessApiService(rt, access_token="")
+
+            # 1. GET /api/cloudgame/login/status includes parsed cloud_quota
+            st_code, login_res = api.handle_json("GET", "/api/cloudgame/login/status")
+            self.assertEqual(st_code, 200)
+            q_login = login_res["data"]["cloud_quota"]
+            self.assertTrue(q_login["checked"])
+            self.assertIs(q_login["has_pass"], True)
+            self.assertEqual(q_login["pass_days_left"], 18)
+            self.assertEqual(q_login["remaining_minutes"], 125)
+            self.assertEqual(q_login["remaining_text"], "2小时5分钟")
+            self.assertIs(q_login["exhausted"], False)
+
+            # 2. GET /api/cloudgame/status includes parsed cloud_quota
+            st_code2, cloud_res = api.handle_json("GET", "/api/cloudgame/status")
+            self.assertEqual(st_code2, 200)
+            self.assertEqual(cloud_res["data"]["cloud_quota"]["pass_days_left"], 18)
+
+            # 3. Task startup populates GET /api/task/status cloud_quota BEFORE entering the game
+            seen_task_quota: list[dict[str, Any]] = []
+
+            def _click_transitions_to_game(script: str, arg: Any = None):
+                if isinstance(arg, list) and "进入游戏" in arg:
+                    # Capture task_status right before entering game stream
+                    st_t, t_res = api.handle_json("GET", "/api/task/status")
+                    self.assertEqual(st_t, 200)
+                    if t_res["data"].get("cloud_quota"):
+                        seen_task_quota.append(t_res["data"]["cloud_quota"])
+                    cap._live_webrtc = True
+                    return [{"url": cap._url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "进入游戏"}}]
+                return [{"url": cap._url, "is_main": True, "offset": [0.0, 0.0], "result": {"text": cap._visible_text}}]
+
+            cap.frame_handler = _click_transitions_to_game
+            rt.ensure_browser_started = lambda **kw: rt.cloud.get_status()  # type: ignore[method-assign]
+            orig_enter = rt.cloud.enter_game
+            rt.cloud.enter_game = lambda **kw: orig_enter(poll_interval=0.05, **kw)  # type: ignore[method-assign]
+            rt.ensure_ok_initialized = lambda: types.SimpleNamespace(get_task=lambda s: (types.SimpleNamespace(), False))  # type: ignore[method-assign]
+            rt._execute_single_ok_task = lambda ok_inst, sel: None  # type: ignore[method-assign]
+
+            rc = rt.run_tasks_blocking(["DailyTask"], account_tag="q_user", exit_browser_after=False, notify=False)
+            self.assertEqual(rc, EXIT_OK)
+            self.assertTrue(seen_task_quota, "task_status.cloud_quota must be populated before entering game")
+            self.assertEqual(seen_task_quota[0]["pass_days_left"], 18)
+            st_t2, t_res2 = api.handle_json("GET", "/api/task/status")
+            self.assertEqual(st_t2, 200)
+            self.assertEqual(t_res2["data"]["cloud_quota"]["remaining_minutes"], 125)
+
+    def test_zero_playtime_early_abort_before_and_after_click_closes_browser(self):
+        from plugins.headless_cloud import EXIT_NO_PLAYTIME
+
+        # Case A: Exhausted right on lobby BEFORE clicking Start Game
+        with tempfile.TemporaryDirectory() as td:
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td) / "configs",
+                logs_dir=Path(td) / "logs",
+            )
+            cap = _FakeCapture(
+                visible_text="云·鸣潮\n畅玩卡 未开通\n免费时长 0分钟\n付费时长 0分钟\n进入游戏",
+            )
+            cap.auth_signals.update({"has_sdk_token": True, "has_token": True, "cuid": "zero_u1"})
+            rt._browser_capture = cap  # type: ignore[assignment]
+            start_clicks: list[Any] = []
+
+            def _track_clicks(script: str, arg: Any = None):
+                if isinstance(arg, list) and "进入游戏" in arg:
+                    start_clicks.append(arg)
+                return [{"url": cap._url, "is_main": True, "offset": [0.0, 0.0], "result": {"text": cap._visible_text}}]
+
+            cap.frame_handler = _track_clicks
+            rt.ensure_browser_started = lambda **kw: rt.cloud.get_status()  # type: ignore[method-assign]
+            stop_calls: list[str] = []
+            orig_stop = rt.stop_browser
+
+            def _rec_stop(purpose: str = "all") -> None:
+                stop_calls.append(purpose)
+                orig_stop(purpose=purpose)
+
+            rt.stop_browser = _rec_stop  # type: ignore[method-assign]
+            t0 = time.monotonic()
+            rc = rt.run_tasks_blocking(["DailyTask"], account_tag="zero_u1", exit_browser_after=True, notify=False)
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(rc, EXIT_NO_PLAYTIME)
+            self.assertLess(elapsed, 2.0)
+            self.assertEqual(start_clicks, [], "Must abort BEFORE clicking Start Game")
+            self.assertIn("task", stop_calls)
+            self.assertIsNone(rt._browser_capture)
+            st = rt.get_task_status()
+            self.assertEqual(st["last_result"], "no_playtime")
+            self.assertEqual(st["last_error"], "云游戏无畅玩卡且可用游戏时长为 0，已自动停止任务")
+            self.assertTrue(st["cloud_quota"]["exhausted"])
+            self.assertFalse(st["running"])
+
+        # Case B: Zero-duration modal pops up right AFTER clicking Start Game
+        with tempfile.TemporaryDirectory() as td:
+            rt2 = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=Path(td) / "configs",
+                logs_dir=Path(td) / "logs",
+            )
+            cap2 = _FakeCapture(
+                visible_text="云·鸣潮\n进入游戏",
+            )
+            cap2.auth_signals.update({"has_sdk_token": True, "has_token": True, "cuid": "zero_u2"})
+            rt2._browser_capture = cap2  # type: ignore[assignment]
+
+            def _modal_after_click(script: str, arg: Any = None):
+                if isinstance(arg, list) and "进入游戏" in arg:
+                    cap2._visible_text = "云·鸣潮\n当前云游戏时长不足，请购买时长后继续游玩"
+                    return [{"url": cap2._url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "进入游戏"}}]
+                return [{"url": cap2._url, "is_main": True, "offset": [0.0, 0.0], "result": {"text": cap2._visible_text}}]
+
+            cap2.frame_handler = _modal_after_click
+            rt2.ensure_browser_started = lambda **kw: rt2.cloud.get_status()  # type: ignore[method-assign]
+            orig_enter = rt2.cloud.enter_game
+            rt2.cloud.enter_game = lambda **kw: orig_enter(poll_interval=0.05, **kw)  # type: ignore[method-assign]
+            rc2 = rt2.run_tasks_blocking(["DailyTask"], account_tag="zero_u2", exit_browser_after=True, notify=False)
+
+            self.assertEqual(rc2, EXIT_NO_PLAYTIME)
+            self.assertIsNone(rt2._browser_capture)
+            st2 = rt2.get_task_status()
+            self.assertEqual(st2["last_result"], "no_playtime")
+            self.assertTrue(st2["cloud_quota"]["exhausted"])
+
+    def test_okww_weekly_garden_disabled_in_schema_and_persisted_config(self):
+        import types
+        from plugins.headless_cloud.task_catalog import (
+            DAILY_TASK_ADDITIONAL_TASKS_KEY,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            configs_dir = Path(td) / "configs"
+            configs_dir.mkdir(parents=True, exist_ok=True)
+            daily_path = configs_dir / "DailyTask.json"
+            # Pre-seed an already-active Weekly Garden config on disk
+            daily_path.write_text(
+                json.dumps(
+                    {
+                        "Which to Farm": "Tacet Suppression",
+                        DAILY_TASK_ADDITIONAL_TASKS_KEY: [
+                            "Check Weekly Garden",
+                            "Auto Farm all Nightmare Nest",
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            rt = HeadlessRuntime(
+                settings_path=Path(td) / "headless_cloud.json",
+                configs_dir=configs_dir,
+                logs_dir=Path(td) / "logs",
+            )
+            api = HeadlessApiService(rt, access_token="")
+
+            # 1. Schema options & default value exclude 'Check Weekly Garden'
+            st_code, cfg_res = api.handle_json("GET", "/api/tasks/DailyTask/config")
+            self.assertEqual(st_code, 200)
+            d = cfg_res["data"]
+            fields_by_key = {f["key"]: f for f in d["fields"]}
+            add_field = fields_by_key[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+            opt_values = [o["value"] for o in (add_field["options"] or [])]
+            self.assertNotIn("Check Weekly Garden", opt_values)
+            self.assertNotIn("Check Weekly Garden", add_field["default"])
+            self.assertNotIn("Check Weekly Garden", add_field["value"])
+            self.assertEqual(add_field["value"], ["Auto Farm all Nightmare Nest"])
+
+            # 2. sanitize_daily_task_config strips it from persisted DailyTask.json on disk
+            changed = rt.sanitize_daily_task_config()
+            self.assertTrue(changed)
+            disk_after = json.loads(daily_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after[DAILY_TASK_ADDITIONAL_TASKS_KEY], ["Auto Farm all Nightmare Nest"])
+
+            # 3. Attempting to PUT 'Check Weekly Garden' (EN or ZH) via task or raw config API strips it
+            st_put, put_res = api.handle_json(
+                "PUT",
+                "/api/tasks/DailyTask/config",
+                body={DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden", "检查每周乐园", "Merge Echo If discarded > 1000"]},
+            )
+            self.assertEqual(st_put, 200)
+            self.assertEqual(
+                put_res["data"]["config"][DAILY_TASK_ADDITIONAL_TASKS_KEY],
+                ["Merge Echo If discarded > 1000"],
+            )
+            disk_put = json.loads(daily_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_put[DAILY_TASK_ADDITIONAL_TASKS_KEY], ["Merge Echo If discarded > 1000"])
+
+            st_raw, raw_res = api.handle_json(
+                "PUT",
+                "/api/configs/DailyTask",
+                body={DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden"]},
+            )
+            self.assertEqual(st_raw, 200)
+            self.assertEqual(raw_res["data"][DAILY_TASK_ADDITIONAL_TASKS_KEY], [])
+
+            # 4. Executing DailyTask strips Check Weekly Garden from live task_obj.config before running
+            class _FakeDailyTask:
+                def __init__(self):
+                    self.default_config = {DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden"]}
+                    self.config = {DAILY_TASK_ADDITIONAL_TASKS_KEY: ["Check Weekly Garden", "Auto Farm all Nightmare Nest"]}
+                    self.ran_with: list[str] = []
+
+                def run(self):
+                    self.ran_with = list(self.config[DAILY_TASK_ADDITIONAL_TASKS_KEY])
+
+            _FakeDailyTask.__name__ = "DailyTask"
+            live_daily = _FakeDailyTask()
+            fake_ok = types.SimpleNamespace(
+                exit_event=threading.Event(),
+                task_executor=types.SimpleNamespace(
+                    onetime_tasks=[live_daily],
+                    trigger_tasks=[],
+                    current_task=None,
+                    paused=True,
+                ),
+                get_task=lambda sel: (live_daily, False),
+                headless_app=types.SimpleNamespace(
+                    start_controller=types.SimpleNamespace(do_start=lambda t, exit_after=False: (t.run(), True)[1])
+                ),
+            )
+            rt._execute_single_ok_task(fake_ok, "DailyTask")
+            self.assertEqual(live_daily.ran_with, ["Auto Farm all Nightmare Nest"])
+            self.assertNotIn("Check Weekly Garden", live_daily.default_config[DAILY_TASK_ADDITIONAL_TASKS_KEY])
+
+
 if __name__ == "__main__":
     unittest.main()

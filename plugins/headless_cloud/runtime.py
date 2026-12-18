@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import ctypes
 import gc
+import inspect
 import json
 import logging
 import os
@@ -28,9 +29,11 @@ from typing import Any
 
 from plugins.headless_cloud import (
     CloudLoginRequiredError,
+    CloudPlaytimeExhaustedError,
     EXIT_ERROR,
     EXIT_LOGIN_REQUIRED,
     EXIT_MAINTENANCE,
+    EXIT_NO_PLAYTIME,
     EXIT_OK,
     PLUGIN_VERSION,
     ServerMaintenanceError,
@@ -42,10 +45,16 @@ from plugins.headless_cloud.headless_browser import (
     sanitize_account_tag,
 )
 from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
-from plugins.headless_cloud.kuro_cloud import KuroCloudManager
+from plugins.headless_cloud.kuro_cloud import CLOUD_NO_PLAYTIME_MESSAGE, KuroCloudManager
 from plugins.headless_cloud.llm_vision import LlmVision
 from plugins.headless_cloud.notifier import CloudNotifier
-from plugins.headless_cloud.task_catalog import TaskCatalog
+from plugins.headless_cloud.task_catalog import (
+    DAILY_TASK_ADDITIONAL_TASKS_KEY,
+    DAILY_TASK_CLASS_NAME,
+    TaskCatalog,
+    sanitize_daily_task_config_on_disk,
+    sanitize_task_config_data,
+)
 from plugins.headless_cloud.win32_compat import install_win32_compat, release_posix_mutex
 
 logger = logging.getLogger("headless_cloud.runtime")
@@ -177,6 +186,7 @@ class HeadlessRuntime:
             "last_result": None,
             "last_exit_code": EXIT_OK,
             "last_error": "",
+            "cloud_quota": None,
             "started_at": None,
             "finished_at": None,
         }
@@ -512,6 +522,7 @@ class HeadlessRuntime:
                     dm.device_dict["browser"]["connected"] = True
             return self._ok_instance
         self.bootstrap()
+        self.sanitize_daily_task_config(create_if_missing=True)
         from config import config as upstream_config
         from ok import OK
 
@@ -522,6 +533,7 @@ class HeadlessRuntime:
             logs_dir=self.logs_dir,
         )
         ok_inst = OK(headless_cfg)
+        self.sanitize_daily_task_config(ok_inst=ok_inst, create_if_missing=True)
         self._attach_log_buffer()
         dm = ok_inst.device_manager
         dm.update_browser_device()
@@ -536,6 +548,51 @@ class HeadlessRuntime:
                 dm.device_dict["browser"]["connected"] = True
         self._ok_instance = ok_inst
         return ok_inst
+
+    def sanitize_daily_task_config(
+        self,
+        ok_inst: Any = None,
+        *,
+        create_if_missing: bool = False,
+    ) -> bool:
+        """Strip ``Check Weekly Garden`` from persisted and live ``DailyTask`` configs."""
+        changed = sanitize_daily_task_config_on_disk(
+            self.configs_dir,
+            create_if_missing=create_if_missing,
+        )
+        target_ok = ok_inst if ok_inst is not None else self._ok_instance
+        executor = getattr(target_ok, "task_executor", None) if target_ok is not None else None
+        if executor is not None:
+            for task_obj in list(getattr(executor, "onetime_tasks", []) or []):
+                if task_obj.__class__.__name__ != DAILY_TASK_CLASS_NAME:
+                    continue
+                def_cfg = getattr(task_obj, "default_config", None)
+                if isinstance(def_cfg, dict):
+                    sanitized_def = sanitize_task_config_data(DAILY_TASK_CLASS_NAME, def_cfg)
+                    if sanitized_def != def_cfg:
+                        def_cfg.update(sanitized_def)
+                        changed = True
+                live_cfg = getattr(task_obj, "config", None)
+                if live_cfg is not None:
+                    try:
+                        cur_map = dict(live_cfg)
+                    except Exception:
+                        cur_map = {}
+                    sanitized_live = sanitize_task_config_data(
+                        DAILY_TASK_CLASS_NAME,
+                        cur_map,
+                        ensure_key=True,
+                    )
+                    if sanitized_live.get(DAILY_TASK_ADDITIONAL_TASKS_KEY) != cur_map.get(DAILY_TASK_ADDITIONAL_TASKS_KEY):
+                        try:
+                            live_cfg[DAILY_TASK_ADDITIONAL_TASKS_KEY] = sanitized_live[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+                            save_fn = getattr(live_cfg, "save_file", None)
+                            if callable(save_fn):
+                                save_fn()
+                            changed = True
+                        except Exception as e:
+                            logger.debug("Failed updating live DailyTask config: %s", e)
+        return changed
 
     # ── Maintenance handling ──
 
@@ -696,9 +753,17 @@ class HeadlessRuntime:
     def _write_worker_status(self, status_path: Path | None, exit_code: int | None = None) -> None:
         if status_path is None:
             return
+        cloud_status = self.cloud.get_status()
+        cloud_quota = cloud_status.get("cloud_quota")
+        if (
+            self.task_status.get("cloud_quota") is None
+            and isinstance(cloud_quota, dict)
+            and cloud_quota.get("checked")
+        ):
+            self.task_status["cloud_quota"] = dict(cloud_quota)
         payload = {
             "task_status": dict(self.task_status),
-            "cloud_status": self.cloud.get_status(),
+            "cloud_status": cloud_status,
             "exit_code": exit_code,
             "updated_at": time.time(),
         }
@@ -722,12 +787,27 @@ class HeadlessRuntime:
             return None
         ts = data.get("task_status")
         if isinstance(ts, dict):
-            for k in ("current_task", "current_task_name", "last_result", "last_exit_code", "last_error", "finished_at"):
+            for k in (
+                "current_task",
+                "current_task_name",
+                "last_result",
+                "last_exit_code",
+                "last_error",
+                "cloud_quota",
+                "finished_at",
+            ):
                 if k in ts and ts[k] is not None:
                     self.task_status[k] = ts[k]
         cs = data.get("cloud_status")
         if isinstance(cs, dict):
             self._worker_cloud_status = cs
+            cs_quota = cs.get("cloud_quota")
+            if (
+                self.task_status.get("cloud_quota") is None
+                and isinstance(cs_quota, dict)
+                and cs_quota.get("checked")
+            ):
+                self.task_status["cloud_quota"] = dict(cs_quota)
             if cs.get("state") == "maintenance" and cs.get("maintenance"):
                 with self.cloud._lock:
                     self.cloud.state = "maintenance"
@@ -737,6 +817,13 @@ class HeadlessRuntime:
     def get_task_status(self) -> dict[str, Any]:
         if self._is_worker_proc_alive():
             self._sync_worker_status()
+        elif (
+            self.task_status.get("running")
+            and self.task_status.get("cloud_quota") is None
+            and isinstance(getattr(self.cloud, "cloud_quota", None), dict)
+            and self.cloud.cloud_quota.get("checked")
+        ):
+            self.task_status["cloud_quota"] = dict(self.cloud.cloud_quota)
         return dict(self.task_status)
 
     def get_cloud_status(self, *, live: bool = False) -> dict[str, Any]:
@@ -789,6 +876,7 @@ class HeadlessRuntime:
                 "last_result": None,
                 "last_exit_code": None,
                 "last_error": "",
+                "cloud_quota": None,
                 "started_at": datetime.now().isoformat(timespec="seconds"),
                 "finished_at": None,
             })
@@ -973,6 +1061,7 @@ class HeadlessRuntime:
             "last_result": None,
             "last_exit_code": None,
             "last_error": "",
+            "cloud_quota": None,
             "started_at": datetime.now().isoformat(timespec="seconds"),
             "finished_at": None,
         })
@@ -1022,10 +1111,29 @@ class HeadlessRuntime:
             preview_thread.start()
 
         try:
+            def _on_quota_update(quota: dict[str, Any]) -> None:
+                if isinstance(quota, dict) and quota.get("checked"):
+                    self.task_status["cloud_quota"] = dict(quota)
+                    self._write_worker_status(status_path)
+
             self._write_worker_status(status_path)
             self.ensure_browser_started(account_tag=tag, persist_tag=False)
             self._write_worker_status(status_path)
-            enter_res = self.cloud.enter_game(stop_event=self._task_stop_event, account_tag=tag)
+            enter_kwargs: dict[str, Any] = {"stop_event": self._task_stop_event, "account_tag": tag}
+            try:
+                sig = inspect.signature(self.cloud.enter_game)
+                if "on_quota" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    enter_kwargs["on_quota"] = _on_quota_update
+            except (TypeError, ValueError):
+                pass
+            enter_res = self.cloud.enter_game(**enter_kwargs)
+            if (
+                isinstance(getattr(self.cloud, "cloud_quota", None), dict)
+                and self.cloud.cloud_quota.get("checked")
+            ):
+                self.task_status["cloud_quota"] = dict(self.cloud.cloud_quota)
             self._write_worker_status(status_path)
             if not enter_res.get("ok"):
                 if self._task_stop_event.is_set() or self.exit_event.is_set():
@@ -1081,6 +1189,28 @@ class HeadlessRuntime:
         except ServerMaintenanceError as err:
             exit_code = EXIT_MAINTENANCE
             self.handle_maintenance(err, account_tag=tag)
+        except CloudPlaytimeExhaustedError as err:
+            exit_code = EXIT_NO_PLAYTIME
+            quota = err.cloud_quota or (
+                dict(self.cloud.cloud_quota) if isinstance(getattr(self.cloud, "cloud_quota", None), dict) else {}
+            )
+            if quota:
+                self.task_status["cloud_quota"] = dict(quota)
+            err_msg = str(err) or CLOUD_NO_PLAYTIME_MESSAGE
+            logger.warning("Cloud playtime exhausted; aborting task cleanly: %s", err_msg)
+            self.task_status.update({
+                "last_result": "no_playtime",
+                "last_exit_code": EXIT_NO_PLAYTIME,
+                "last_error": err_msg,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+            })
+            if notify:
+                self.notifier.notify(
+                    "no_playtime",
+                    "OK-WW 云·鸣潮可用游戏时长为 0，已自动停止任务",
+                    err_msg,
+                    account_tag=tag,
+                )
         except CloudLoginRequiredError as err:
             exit_code = EXIT_LOGIN_REQUIRED
             logger.warning("Cloud login required: %s", err)
@@ -1118,7 +1248,12 @@ class HeadlessRuntime:
             if preview_thread is not None and preview_thread.is_alive():
                 preview_thread.join(timeout=2.0)
             is_current_worker = worker_gen is None or worker_gen == self._worker_generation
-            if is_current_worker and (exit_browser_after or self._task_stop_event.is_set() or self.exit_event.is_set()):
+            if is_current_worker and (
+                exit_browser_after
+                or self._task_stop_event.is_set()
+                or self.exit_event.is_set()
+                or self.task_status.get("last_result") == "no_playtime"
+            ):
                 try:
                     self.stop_browser(purpose="task")
                 except Exception as e:
@@ -1140,6 +1275,16 @@ class HeadlessRuntime:
     def _execute_single_ok_task(self, ok_inst: Any, task_selector: str | int) -> None:
         """Run one OK-WW task without poisoning ok_inst.exit_event and surface underlying task errors."""
         task_obj, is_trigger = ok_inst.get_task(task_selector)
+        if task_obj.__class__.__name__ == DAILY_TASK_CLASS_NAME or str(task_selector).strip() == DAILY_TASK_CLASS_NAME:
+            self.sanitize_daily_task_config(ok_inst=ok_inst, create_if_missing=True)
+            live_cfg = getattr(task_obj, "config", None)
+            if live_cfg is not None:
+                try:
+                    cur_map = dict(live_cfg)
+                    sanitized_live = sanitize_task_config_data(DAILY_TASK_CLASS_NAME, cur_map, ensure_key=True)
+                    live_cfg[DAILY_TASK_ADDITIONAL_TASKS_KEY] = sanitized_live[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+                except Exception:
+                    pass
         if hasattr(ok_inst, "exit_event") and ok_inst.exit_event.is_set():
             ok_inst.exit_event.clear()
 
@@ -1271,13 +1416,19 @@ class HeadlessRuntime:
         path = self._safe_config_path(name)
         if not path.is_file():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and path.stem.lower() == DAILY_TASK_CLASS_NAME.lower():
+            return sanitize_task_config_data(DAILY_TASK_CLASS_NAME, data)
+        return data
 
     def update_ok_config(self, name: str, data: dict[str, Any]) -> dict[str, Any]:
         path = self._safe_config_path(name)
+        payload = data
+        if isinstance(data, dict) and path.stem.lower() == DAILY_TASK_CLASS_NAME.lower():
+            payload = sanitize_task_config_data(DAILY_TASK_CLASS_NAME, data, ensure_key=True)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        return data
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return payload
 
     # ── SRA-aligned Operator remote call interface ──
 

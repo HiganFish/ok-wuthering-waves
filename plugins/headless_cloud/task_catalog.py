@@ -42,6 +42,97 @@ _FALLBACK_ZH: dict[str, str] = {
     "In-game hotkey used to open the Bag.": "游戏内打开背包的快捷键",
 }
 
+DAILY_TASK_CLASS_NAME = "DailyTask"
+DAILY_TASK_ADDITIONAL_TASKS_KEY = "Additional Tasks to Run After Daily Task"
+DISABLED_DAILY_ADDITIONAL_OPTIONS = frozenset(
+    {
+        "Check Weekly Garden",
+        "检查每周乐园",
+        "检测每周乐园",
+    }
+)
+
+
+def _strip_disabled_daily_options(values: Any) -> list[Any]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [item for item in values if str(item) not in DISABLED_DAILY_ADDITIONAL_OPTIONS]
+
+
+def sanitize_task_config_data(
+    class_name: str,
+    config_data: dict[str, Any],
+    *,
+    ensure_key: bool = False,
+) -> dict[str, Any]:
+    """Strip disabled options (``Check Weekly Garden``) from ``DailyTask`` config dicts."""
+    if not isinstance(config_data, dict):
+        return config_data
+    cleaned = dict(config_data)
+    if str(class_name or "").strip().lower() == DAILY_TASK_CLASS_NAME.lower():
+        if DAILY_TASK_ADDITIONAL_TASKS_KEY in cleaned:
+            raw_val = cleaned[DAILY_TASK_ADDITIONAL_TASKS_KEY]
+            if isinstance(raw_val, (list, tuple)):
+                cleaned[DAILY_TASK_ADDITIONAL_TASKS_KEY] = _strip_disabled_daily_options(raw_val)
+            elif str(raw_val) in DISABLED_DAILY_ADDITIONAL_OPTIONS:
+                cleaned[DAILY_TASK_ADDITIONAL_TASKS_KEY] = []
+        elif ensure_key:
+            cleaned[DAILY_TASK_ADDITIONAL_TASKS_KEY] = []
+    return cleaned
+
+
+def sanitize_task_schema_meta(
+    class_name: str,
+    default_config: dict[str, Any],
+    config_type: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Strip disabled options from ``DailyTask`` schema options & default_config."""
+    if str(class_name or "").strip().lower() != DAILY_TASK_CLASS_NAME.lower():
+        return default_config, config_type
+    clean_defaults = sanitize_task_config_data(class_name, default_config, ensure_key=False)
+    clean_types = dict(config_type) if isinstance(config_type, dict) else {}
+    add_spec = clean_types.get(DAILY_TASK_ADDITIONAL_TASKS_KEY)
+    if isinstance(add_spec, dict):
+        add_spec = dict(add_spec)
+        if isinstance(add_spec.get("options"), (list, tuple)):
+            add_spec["options"] = _strip_disabled_daily_options(add_spec["options"])
+        if isinstance(add_spec.get("options_available"), (list, tuple)):
+            add_spec["options_available"] = _strip_disabled_daily_options(add_spec["options_available"])
+        clean_types[DAILY_TASK_ADDITIONAL_TASKS_KEY] = add_spec
+    return clean_defaults, clean_types
+
+
+def sanitize_daily_task_config_on_disk(
+    configs_dir: str | Path,
+    *,
+    create_if_missing: bool = False,
+) -> bool:
+    """Ensure ``configs_dir/DailyTask.json`` does not contain ``Check Weekly Garden``.
+
+    Returns True when the file on disk was created or updated.
+    """
+    path = Path(configs_dir) / f"{DAILY_TASK_CLASS_NAME}.json"
+    if not path.is_file():
+        if not create_if_missing:
+            return False
+        data: dict[str, Any] = {DAILY_TASK_ADDITIONAL_TASKS_KEY: []}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.warning("Failed to read %s while sanitizing DailyTask config: %s", path, e)
+        return False
+    if not isinstance(raw, dict):
+        return False
+    cleaned = sanitize_task_config_data(DAILY_TASK_CLASS_NAME, raw, ensure_key=True)
+    if cleaned != raw:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    return False
+
 # Static fallback list used only if config.py cannot be imported directly (e.g. bare python without ok-script)
 _FALLBACK_CONFIG_TASKS: dict[str, list[tuple[str, str]]] = {
     "onetime": [
@@ -484,6 +575,11 @@ class TaskCatalog:
         raw_name = str(meta.get("name") or class_name)
         raw_desc = str(meta.get("description") or "")
         raw_group = str(meta.get("group_name") or "")
+        clean_defaults, clean_config_type = sanitize_task_schema_meta(
+            class_name,
+            meta.get("default_config") or {},
+            meta.get("config_type") or {},
+        )
 
         return {
             "index": index,
@@ -499,9 +595,9 @@ class TaskCatalog:
             "group_name": self.tr(raw_group) if raw_group else ("单次任务" if kind == "onetime" else "触发器任务"),
             "visible": bool(meta.get("visible", True)),
             "enabled": bool(meta.get("enabled", False)),
-            "default_config": meta.get("default_config") or {},
+            "default_config": clean_defaults,
             "config_description": meta.get("config_description") or {},
-            "config_type": meta.get("config_type") or {},
+            "config_type": clean_config_type,
         }
 
     def _get_live_task_map(self, ok_inst: Any = None) -> dict[str, Any]:
@@ -609,14 +705,19 @@ class TaskCatalog:
                     merged[k] = _safe_clone_meta(v)
             except Exception:
                 pass
-        return merged
+        return sanitize_task_config_data(config_name, merged)
 
     def _save_persisted_config(self, config_name: str, config_data: dict[str, Any], live_obj: Any = None) -> None:
+        sanitized = sanitize_task_config_data(
+            config_name,
+            config_data,
+            ensure_key=(str(config_name).strip().lower() == DAILY_TASK_CLASS_NAME.lower()),
+        )
         path = self._config_file(config_name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(config_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        path.write_text(json.dumps(sanitized, ensure_ascii=False, indent=2), encoding="utf-8")
         if live_obj is not None and getattr(live_obj, "config", None) is not None:
-            for k, v in config_data.items():
+            for k, v in sanitized.items():
                 try:
                     live_obj.config[k] = v
                 except Exception:
