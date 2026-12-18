@@ -292,7 +292,9 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self.playwright = None
         self._cdp_browser = None
         self._owns_browser = True
+        self._owns_context = False
         self._init_script_keys: set[str] = set()
+        self._cdp_script_ids: list[str] = []
         self.browser = None
         self.page = None
         self._cdp = None
@@ -332,14 +334,23 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             coro.close()
             return None
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        return future.result(timeout=timeout)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def _run_quietly(self, coro: Any, timeout: float = FRAME_SOURCE_TIMEOUT) -> Any:
         if not self.loop.is_running():
             coro.close()
             return None
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         try:
-            return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=timeout)
+            return future.result(timeout=timeout)
+        except TimeoutError as e:
+            future.cancel()
+            logger.debug("Playwright background call timed out: %s", e)
+            return None
         except Exception as e:
             logger.debug("Playwright background call failed: %s", e)
             return None
@@ -404,11 +415,21 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     async def _launch_browser_async(self) -> None:
         from playwright.async_api import async_playwright
 
+        # Clean up any stale prior connection before creating a fresh Playwright instance
+        if (
+            self.playwright is not None
+            or self.browser is not None
+            or self.page is not None
+            or self._cdp_browser is not None
+        ):
+            await self._close_async()
+
         if self.cdp_url:
             ensure_loopback_no_proxy()
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
         self._last_http_error = None
+        self._cdp_script_ids = []
         width, height = self._size
 
         if self.cdp_url:
@@ -417,14 +438,17 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self._owns_browser = False
             if self._cdp_browser.contexts:
                 self.browser = self._cdp_browser.contexts[0]
+                self._owns_context = False
             else:
                 self.browser = await self._cdp_browser.new_context(
                     viewport={"width": width, "height": height},
                     device_scale_factor=1,
                     locale="zh-CN",
                 )
+                self._owns_context = True
         else:
             self._owns_browser = True
+            self._owns_context = False
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             args = build_chromium_launch_args(
                 width,
@@ -483,17 +507,15 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             if self.browser is None:
                 raise CaptureException("Failed to launch Chromium browser: " + "; ".join(launch_errors))
 
-        # Inject pointer-lock policy (deduplicated & idempotent across shared CDP reconnects)
+        # Prepare pointer-lock policy & WebRTC PeerConnection registry init scripts
         pointer_lock_mode = self.config.get("fake_pointer_lock", True)
-        if pointer_lock_mode is True and "fake_pointer_lock" not in self._init_script_keys:
-            await self.browser.add_init_script(script=f"({FAKE_POINTER_LOCK_JS})()")
-            self._init_script_keys.add("fake_pointer_lock")
-        elif pointer_lock_mode == "block" and "block_pointer_lock" not in self._init_script_keys:
-            await self.browser.add_init_script(script=f"({BLOCK_POINTER_LOCK_JS})()")
-            self._init_script_keys.add("block_pointer_lock")
+        init_scripts: list[tuple[str, str]] = []
+        if pointer_lock_mode is True:
+            init_scripts.append(("fake_pointer_lock", f"({FAKE_POINTER_LOCK_JS})()"))
+        elif pointer_lock_mode == "block":
+            init_scripts.append(("block_pointer_lock", f"({BLOCK_POINTER_LOCK_JS})()"))
 
-        # Inject WebRTC PeerConnection registry before navigating (idempotent guard)
-        if self.capture_mode == "webrtc" and "webrtc_registry" not in self._init_script_keys:
+        if self.capture_mode == "webrtc":
             try:
                 from ok.device.capture_methods.browser_webrtc import PEER_CONNECTION_REGISTRY_JS
 
@@ -503,11 +525,16 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                     f"({PEER_CONNECTION_REGISTRY_JS})(); "
                     "} })();"
                 )
-                await self.browser.add_init_script(script=guarded_webrtc_js)
-                self._init_script_keys.add("webrtc_registry")
+                init_scripts.append(("webrtc_registry", guarded_webrtc_js))
             except ImportError:
                 logger.warning("ok.device.capture_methods.browser_webrtc unavailable; using screenshot capture.")
                 self.capture_mode = "screenshot"
+
+        if self._owns_browser:
+            for key, src in init_scripts:
+                if key not in self._init_script_keys:
+                    await self.browser.add_init_script(script=src)
+                    self._init_script_keys.add(key)
 
         await asyncio.sleep(0.1)
         url = self.config.get("url") or "https://mc.kurogames.com/cloud/#/"
@@ -534,9 +561,18 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         self.page.on("response", _on_response)
 
-        # Open CDP session & enforce exact viewport metrics (important in headless Chromium)
+        # Open CDP session, register removable document scripts (shared CDP mode), & enforce exact viewport metrics
         try:
             self._cdp = await self.browser.new_cdp_session(self.page)
+            if not self._owns_browser and init_scripts:
+                for _key, src in init_scripts:
+                    try:
+                        res = await self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": src})
+                        ident = res.get("identifier") if isinstance(res, dict) else None
+                        if ident:
+                            self._cdp_script_ids.append(str(ident))
+                    except Exception as e:
+                        logger.debug("CDP addScriptToEvaluateOnNewDocument skipped: %s", e)
             await self._cdp.send(
                 "Emulation.setDeviceMetricsOverride",
                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
@@ -570,66 +606,165 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         logger.info("Headless browser ready at %s (%dx%d)", self.page.url, width, height)
 
-    async def _close_async(self) -> None:
-        if self._cdp is not None:
-            if not self._owns_browser:
+    @staticmethod
+    def _force_terminate_playwright_driver(pw: Any) -> None:
+        """Last-resort fallback to terminate a hung Playwright Node.js driver transport/subprocess."""
+        if pw is None:
+            return
+        candidates: list[Any] = []
+        stop_fn = getattr(pw, "stop", None)
+        stop_owner = getattr(stop_fn, "__self__", None)
+        for root in (pw, getattr(pw, "_impl_obj", None), stop_owner):
+            if root is None:
+                continue
+            for holder in (
+                root,
+                getattr(root, "_client", None),
+                getattr(root, "_connection", None),
+            ):
+                if holder is None:
+                    continue
+                transport = getattr(holder, "_transport", None)
+                if transport is not None and transport not in candidates:
+                    candidates.append(transport)
+                conn = getattr(holder, "_connection", None)
+                if conn is not None:
+                    tr = getattr(conn, "_transport", None)
+                    if tr is not None and tr not in candidates:
+                        candidates.append(tr)
+        for transport in candidates:
+            for method_name in ("request_stop", "dispose"):
+                fn = getattr(transport, method_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+            proc = getattr(transport, "_proc", None)
+            if proc is not None and getattr(proc, "returncode", None) is None:
                 try:
-                    await self._cdp.send("Emulation.clearDeviceMetricsOverride")
+                    proc.terminate()
                 except Exception:
-                    pass
-            try:
-                await self._cdp.detach()
-            except Exception:
-                pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    async def _cancel_pending_tasks_async(self) -> None:
+        current = asyncio.current_task()
+        pending = [t for t in asyncio.all_tasks(self.loop) if t is not current and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=2.0)
+
+    async def _close_async(self) -> None:
+        try:
+            cdp = self._cdp
             self._cdp = None
-        if self.page is not None:
-            try:
-                open_count = (
-                    len([p for p in list(self.browser.pages) if not p.is_closed()])
-                    if self.browser is not None
-                    else 0
-                )
-                if not self._owns_browser and self.browser is not None and open_count <= 1:
-                    # Clear beforeunload guards & close active WebRTC peers so parking on about:blank never hangs
+            script_ids = list(self._cdp_script_ids)
+            self._cdp_script_ids.clear()
+            if cdp is not None:
+                for ident in script_ids:
                     try:
                         await asyncio.wait_for(
-                            self.page.evaluate(
-                                "() => { try { window.onbeforeunload = null; } catch (e) {} "
-                                "try { for (const pc of (window.__okPeerConnections || [])) { "
-                                "try { pc.close(); } catch (e) {} } } catch (e) {} }"
-                            ),
+                            cdp.send("Page.removeScriptToEvaluateOnNewDocument", {"identifier": ident}),
                             timeout=1.5,
                         )
                     except Exception:
                         pass
+                if not self._owns_browser:
                     try:
-                        # Keep the shared external Chromium alive by parking its last tab on about:blank
-                        await self.page.goto("about:blank", timeout=5000)
+                        await asyncio.wait_for(
+                            cdp.send("Emulation.clearDeviceMetricsOverride"),
+                            timeout=1.5,
+                        )
                     except Exception:
-                        try:
-                            await self.page.close()
-                        except Exception:
-                            pass
-                else:
-                    await self.page.close()
-            except Exception:
-                pass
-            self.page = None
-        if self.browser is not None:
-            if self._owns_browser:
+                        pass
                 try:
-                    await self.browser.close()
+                    await asyncio.wait_for(cdp.detach(), timeout=1.5)
                 except Exception:
                     pass
+
+            old_page = self.page
+            self.page = None
+            if old_page is not None:
+                try:
+                    open_count = (
+                        len([p for p in list(self.browser.pages) if not p.is_closed()])
+                        if self.browser is not None
+                        else 0
+                    )
+                    if not self._owns_browser and not self._owns_context and self.browser is not None and open_count <= 1:
+                        # Clear beforeunload guards & close active WebRTC peers so tab teardown never hangs
+                        try:
+                            await asyncio.wait_for(
+                                old_page.evaluate(
+                                    "() => { try { window.onbeforeunload = null; } catch (e) {} "
+                                    "try { for (const pc of (window.__okPeerConnections || [])) { "
+                                    "try { pc.close(); } catch (e) {} } } catch (e) {} }"
+                                ),
+                                timeout=1.5,
+                            )
+                        except Exception:
+                            pass
+                        # Prefer fresh-tab replacement so Chromium destroys old WebContents & renderer heap
+                        # while preserving 1 open tab to keep external shared Chromium alive.
+                        replaced = False
+                        new_page_fn = getattr(self.browser, "new_page", None)
+                        if callable(new_page_fn):
+                            try:
+                                blank = await asyncio.wait_for(new_page_fn(), timeout=2.0)
+                                if blank is not None and blank is not old_page:
+                                    try:
+                                        await asyncio.wait_for(old_page.close(), timeout=2.0)
+                                        replaced = True
+                                    except Exception:
+                                        pass
+                            except Exception:
+                                pass
+                        if not replaced:
+                            try:
+                                await asyncio.wait_for(old_page.goto("about:blank", timeout=2000), timeout=2.5)
+                            except Exception:
+                                try:
+                                    await asyncio.wait_for(old_page.close(), timeout=1.5)
+                                except Exception:
+                                    pass
+                    else:
+                        await asyncio.wait_for(old_page.close(), timeout=2.0)
+                except Exception:
+                    pass
+
+            browser = self.browser
             self.browser = None
-        self._cdp_browser = None
-        self._init_script_keys.clear()
-        if self.playwright is not None:
-            try:
-                await self.playwright.stop()
-            except Exception:
-                pass
-            self.playwright = None
+            owns_browser = self._owns_browser
+            owns_context = self._owns_context
+            self._owns_context = False
+            if browser is not None and (owns_browser or owns_context):
+                try:
+                    await asyncio.wait_for(browser.close(), timeout=2.5)
+                except Exception:
+                    pass
+
+            cdp_browser = self._cdp_browser
+            self._cdp_browser = None
+            if cdp_browser is not None and callable(getattr(cdp_browser, "close", None)):
+                try:
+                    await asyncio.wait_for(cdp_browser.close(), timeout=2.0)
+                except Exception:
+                    pass
+
+            self._init_script_keys.clear()
+        finally:
+            pw = self.playwright
+            if pw is not None:
+                try:
+                    await asyncio.wait_for(pw.stop(), timeout=5.0)
+                    self.playwright = None
+                except BaseException:
+                    self._force_terminate_playwright_driver(pw)
+                    self.playwright = None
 
     def close(self) -> None:
         logger.info("Closing HeadlessBrowserCaptureMethod")
@@ -642,10 +777,23 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         if self.loop.is_running():
             try:
-                self.run_in_loop(self._close_async(), timeout=15.0)
+                self.run_in_loop(self._close_async(), timeout=20.0)
             except Exception as e:
                 logger.debug("Error during _close_async: %s", e)
-            self.loop.call_soon_threadsafe(self.loop.stop)
+            if self.playwright is not None:
+                self._force_terminate_playwright_driver(self.playwright)
+                self.playwright = None
+            try:
+                self.run_in_loop(self._cancel_pending_tasks_async(), timeout=3.0)
+            except Exception as e:
+                logger.debug("Error cancelling pending event loop tasks: %s", e)
+            try:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+            except Exception:
+                pass
+        elif self.playwright is not None:
+            self._force_terminate_playwright_driver(self.playwright)
+            self.playwright = None
         if self.loop_thread.is_alive():
             self.loop_thread.join(timeout=3.0)
         if not self.loop.is_running() and not self.loop.is_closed():
@@ -657,6 +805,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self.browser = None
         self._cdp = None
         self._cdp_browser = None
+        self.playwright = None
+        self._owns_context = False
         self._frame_source = None
 
     # ── Frame capture (OK-WW BaseCaptureMethod interface) ──
