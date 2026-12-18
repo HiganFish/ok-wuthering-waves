@@ -1346,6 +1346,178 @@ class TestKuroCloudAndMaintenance(unittest.TestCase):
             self.assertEqual(sim["start_clicks"], 2)
             self.assertFalse(sim["error_open"])
 
+    def test_cloud_service_error_modal_detection_reentry_and_max_retries(self):
+        from plugins.headless_cloud import kuro_cloud as kc
+
+        err_1020 = "提示\n【云服务错误：1020】检测到您已长时间未进行操作，已和服务器断开连接。\n退出游戏"
+        err_4012 = "提示\n【云服务错误：4012】检测到您已长时间未进行操作，已和服务器断开连接\n确定"
+        err_5001 = "提示\n【云服务错误：5001】启动游戏失败，请稍后重试\n退出游戏"
+        err_soft = "提示\n启动失败，请稍后重试\n退出游戏"
+        normal_lobby = "云·鸣潮 进入游戏 免费时长 30分钟 退出登录"
+
+        self.assertEqual(detect_cloud_disconnect_modal(err_1020), "云服务错误")
+        self.assertEqual(detect_cloud_disconnect_modal(err_4012), "云服务错误")
+        self.assertEqual(detect_cloud_disconnect_modal(err_5001), "云服务错误")
+        self.assertEqual(detect_cloud_disconnect_modal(err_soft), "启动失败")
+        self.assertEqual(detect_cloud_disconnect_modal(normal_lobby), "")
+        self.assertEqual(extract_strict_queue_info(err_5001), "")
+        self.assertIn("云服务错误", kc._CLICK_CLOUD_EXIT_JS)
+
+        # 1. Recover cleanly from 【云服务错误：5001】 (no 断开连接 substring) + verify login_status/inspect_state
+        with tempfile.TemporaryDirectory() as td:
+            sim = {
+                "start_clicks": 0,
+                "error_open": False,
+                "exit_clicks": 0,
+                "video_live": False,
+            }
+            cap = _FakeCapture(visible_text="云·鸣潮 进入游戏")
+            cap.auth_signals = {
+                "has_token": True,
+                "has_sdk_token": True,
+                "cuid": "10086778",
+                "cookie_keys": [],
+                "storage_keys": [],
+            }
+            cap.has_live_webrtc_video = lambda: bool(sim["video_live"])  # type: ignore[method-assign]
+
+            def _handler_recover(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    txt = err_5001 if sim["error_open"] else "云·鸣潮 进入游戏"
+                    return [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": txt,
+                                "login_dialog_visible": False,
+                                "login_trigger_visible": False,
+                                "user_profile_visible": True,
+                                "h5_sdk_phone_visible": False,
+                                "h5_sdk_code_visible": False,
+                                "popup_blocking": False,
+                                "popup_hint": "",
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": 0,
+                                "sms_sent_toast": False,
+                                "error_message": "",
+                            },
+                        }
+                    ]
+                if script is kc._DISMISS_POPUP_JS:
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"dismissed": False, "method": "", "hint": ""}}]
+                if script is kc._CLICK_TEXT_JS:
+                    candidates = arg or []
+                    if "进入游戏" in candidates and not sim["error_open"]:
+                        sim["start_clicks"] += 1
+                        if sim["start_clicks"] == 1:
+                            sim["error_open"] = True
+                            sim["video_live"] = False
+                        else:
+                            sim["video_live"] = True
+                        return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "进入游戏"}}]
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": False, "text": ""}}]
+                if script is kc._CLICK_CLOUD_EXIT_JS:
+                    if sim["error_open"]:
+                        sim["exit_clicks"] += 1
+                        sim["error_open"] = False
+                        return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "退出游戏"}}]
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": False, "text": ""}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap.frame_handler = _handler_recover
+            mgr = KuroCloudManager(
+                capture_getter=lambda: cap,
+                settings_getter=lambda: {"maintenance": {"enabled": False}, "cloud": {"queue_timeout": 10}},
+                logs_dir=Path(td),
+                sessions_dir=Path(td) / "sessions",
+            )
+
+            # Verify state is NOT masked by logged_in=True when error modal is open
+            sim["error_open"] = True
+            st_live = mgr.inspect_state(check_maintenance=False)
+            self.assertEqual(st_live["state"], "disconnected")
+            self.assertTrue(st_live["cloud_error_modal"])
+            self.assertEqual(st_live["cloud_error_hint"], "云服务错误")
+            login_st = mgr.login_status()
+            self.assertEqual(login_st["state"], "disconnected")
+            self.assertTrue(login_st["cloud_error_modal"])
+
+            # Now test full enter_game recovery from lobby -> 【云服务错误：5001】 -> click 退出游戏 -> re-enter -> in_game
+            sim["error_open"] = False
+            res = mgr.enter_game(timeout=5.0, poll_interval=0.05, account_tag="retry_user_5001")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["state"], "in_game")
+            self.assertEqual(sim["exit_clicks"], 1)
+            self.assertEqual(sim["start_clicks"], 2)
+            self.assertFalse(sim["error_open"])
+
+        # 2. Persistent modal triggers reload_page() on retry_count >= 2 even if DOM click succeeded, then fails fast at cap=5
+        with tempfile.TemporaryDirectory() as td:
+            sim_stuck = {"exit_clicks": 0, "reloads": 0}
+            cap2 = _FakeCapture(visible_text=err_5001)
+            cap2.auth_signals = {
+                "has_token": True,
+                "has_sdk_token": True,
+                "cuid": "10086779",
+                "cookie_keys": [],
+                "storage_keys": [],
+            }
+
+            def _reload_stub() -> bool:
+                sim_stuck["reloads"] += 1
+                return True
+
+            cap2.reload_page = _reload_stub  # type: ignore[method-assign]
+
+            def _handler_stuck(script: str, arg: Any = None):
+                if script is kc._INSPECT_LOGIN_JS:
+                    return [
+                        {
+                            "url": DEFAULT_CLOUD_URL,
+                            "is_main": True,
+                            "offset": [0.0, 0.0],
+                            "result": {
+                                "text": err_5001,
+                                "login_dialog_visible": False,
+                                "login_trigger_visible": False,
+                                "user_profile_visible": True,
+                                "h5_sdk_phone_visible": False,
+                                "h5_sdk_code_visible": False,
+                                "popup_blocking": False,
+                                "popup_hint": "",
+                                "captcha_active": False,
+                                "captcha_box": None,
+                                "captcha_hint": "",
+                                "sms_countdown": 0,
+                                "sms_sent_toast": False,
+                                "error_message": "",
+                            },
+                        }
+                    ]
+                if script is kc._CLICK_CLOUD_EXIT_JS:
+                    sim_stuck["exit_clicks"] += 1
+                    return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "text": "退出游戏"}}]
+                return [{"url": DEFAULT_CLOUD_URL, "is_main": True, "offset": [0.0, 0.0], "result": None}]
+
+            cap2.frame_handler = _handler_stuck
+            mgr2 = KuroCloudManager(
+                capture_getter=lambda: cap2,
+                settings_getter=lambda: {"maintenance": {"enabled": False}, "cloud": {"queue_timeout": 10}},
+                logs_dir=Path(td),
+                sessions_dir=Path(td) / "sessions",
+            )
+            res2 = mgr2.enter_game(timeout=5.0, poll_interval=0.05, account_tag="stuck_user")
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["state"], "disconnected")
+            self.assertIn("云服务错误", res2["message"])
+            self.assertEqual(sim_stuck["exit_clicks"], 5)
+            # retry_count 2, 3, 4 should each trigger reload_page() fallback
+            self.assertEqual(sim_stuck["reloads"], 3)
+
     def test_enter_game_raises_on_login_required(self):
         with tempfile.TemporaryDirectory() as td:
             cap = _FakeCapture(visible_text="请输入手机号 获取验证码")
@@ -2317,6 +2489,128 @@ class TestTaskReliabilityHooks(unittest.TestCase):
 
         self.assertIs(_FakeBaseWWTask.wait_login, orig_wait_login)
         self.assertIs(_FakeBaseWWTask.ensure_main, orig_ensure_main)
+
+    def test_mid_task_cloud_dom_error_modal_recovery_in_is_main_and_wait_login(self):
+        class _FakeDomCap:
+            def __init__(self, text: str, *, live_video: bool = True, clear_on_click: bool = True):
+                self._text = text
+                self._live_video = live_video
+                self._clear_on_click = clear_on_click
+                self.clicks: list[str] = []
+                self.reloads = 0
+
+            def connected(self):
+                return True
+
+            def has_live_webrtc_video(self):
+                return self._live_video
+
+            def get_current_url(self):
+                return "https://mc.kurogames.com/cloud/#/"
+
+            def get_visible_text(self):
+                return self._text
+
+            def find_frame_and_click(self, selectors, **_kw):
+                for sel in selectors:
+                    if sel == "text=退出游戏" and "退出游戏" in self._text:
+                        self.clicks.append(sel)
+                        if self._clear_on_click:
+                            self._text = "云·鸣潮 进入游戏"
+                            self._live_video = False
+                        return {"ok": True, "clicked": True, "selector": sel}
+                return {"ok": False, "clicked": False, "selector": ""}
+
+            def evaluate_js(self, _script, _arg=None):
+                if "确定" in self._text:
+                    self.clicks.append("js:确定")
+                    if self._clear_on_click:
+                        self._text = "云·鸣潮 进入游戏"
+                        self._live_video = False
+                    return {"clicked": True, "text": "确定"}
+                return {"clicked": False, "text": ""}
+
+            def reload_page(self):
+                self.reloads += 1
+                return True
+
+        class _FakeBaseWWTask:
+            def __init__(self, *, capture, logged_in=True, in_world=True):
+                self.logged_in = logged_in
+                self._in_world = in_world
+                self.ocr_calls = 0
+                self.sleeps: list[float] = []
+                self.executor = type(
+                    "Exec",
+                    (),
+                    {"device_manager": type("DM", (), {"capture_method": capture})()},
+                )()
+
+            def is_browser(self):
+                return True
+
+            def in_team_and_world(self):
+                return self._in_world
+
+            def sleep(self, sec):
+                self.sleeps.append(sec)
+
+            def ocr(self, log=False):
+                self.ocr_calls += 1
+                return []
+
+            def is_main(self, esc=True):
+                return self._in_world
+
+            def wait_login(self):
+                return False
+
+            def ensure_main(self, esc=True, time_out=30):
+                return time_out
+
+        orig_is_main = _FakeBaseWWTask.is_main
+        orig_wait_login = _FakeBaseWWTask.wait_login
+        cm, hooks = self._install_with_fake_base_task(_FakeBaseWWTask)
+        with cm:
+            try:
+                installed = hooks.install_hooks(
+                    maintenance_checker=lambda _texts, _t: None,
+                )
+                self.assertTrue(installed.get("is_main_skip_dialog_confirm"))
+                self.assertTrue(installed.get("cloud_disconnect_wait_login"))
+
+                # 1. Mid-task is_main(): catches 【云服务错误：1020】 DOM modal EVEN WHEN WebRTC video is live & in_world=True
+                cap1 = _FakeDomCap("提示\n【云服务错误：1020】检测到您已长时间未进行操作，已和服务器断开连接。\n退出游戏", live_video=True)
+                t1 = _FakeBaseWWTask(capture=cap1, logged_in=True, in_world=True)
+                self.assertFalse(t1.is_main())
+                self.assertFalse(t1.logged_in)
+                self.assertEqual(cap1.clicks, ["text=退出游戏"])
+                # Next is_main() sees clean DOM and resets retry counter
+                self.assertTrue(t1.is_main())
+                self.assertEqual(getattr(t1, "_headless_cloud_error_retries", 0), 0)
+
+                # 2. wait_login(): catches 【云服务错误：4012】 (确定-only modal) via JS fallback without running OCR
+                cap2 = _FakeDomCap("提示\n【云服务错误：4012】检测到您已长时间未进行操作，已和服务器断开连接\n确定", live_video=False)
+                t2 = _FakeBaseWWTask(capture=cap2, logged_in=False, in_world=False)
+                self.assertFalse(t2.wait_login())
+                self.assertEqual(cap2.clicks, ["js:确定"])
+                self.assertEqual(t2.ocr_calls, 0)
+
+                # 3. Persistent 【云服务错误】 modal during wait_login() reloads after retry >= 2 and fails fast at retry cap=5
+                cap3 = _FakeDomCap("提示\n【云服务错误：5001】启动游戏失败\n退出游戏", live_video=False, clear_on_click=False)
+                t3 = _FakeBaseWWTask(capture=cap3, logged_in=False, in_world=False)
+                for _ in range(5):
+                    self.assertFalse(t3.wait_login())
+                self.assertEqual(len(cap3.clicks), 5)
+                self.assertEqual(cap3.reloads, 3)
+                with self.assertRaises(RuntimeError) as ctx:
+                    t3.wait_login()
+                self.assertIn("云服务错误", str(ctx.exception))
+            finally:
+                hooks.uninstall_hooks()
+
+        self.assertIs(_FakeBaseWWTask.is_main, orig_is_main)
+        self.assertIs(_FakeBaseWWTask.wait_login, orig_wait_login)
 
     def test_dec_log_reliability_hooks_skip_dialog_overshoot_esc_monthly_card_and_beacon(self):
         class CannotFindException(Exception):

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import sys
-import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -270,22 +269,33 @@ def install_hooks(
         logger.debug("Skipping CombatCheck hook: %s", e)
         installed["combat_check"] = False
 
-    # 4. BaseWWTask.wait_login in-game maintenance OCR detection hook
-    if maintenance_checker is not None:
-        try:
-            from src.task.BaseWWTask import BaseWWTask
+    # 4. BaseWWTask.wait_login: DOM cloud error modal recovery + in-game maintenance OCR detection hook
+    try:
+        from src.task.BaseWWTask import BaseWWTask
 
+        if hasattr(BaseWWTask, "wait_login"):
             orig_wait_login = _ORIGINALS.get((BaseWWTask, "wait_login"), BaseWWTask.wait_login)
 
             def _maintenance_aware_wait_login(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+                is_browser = getattr(self_task, "is_browser", None)
+                if (
+                    not getattr(self_task, "logged_in", False)
+                    and callable(is_browser)
+                    and is_browser()
+                    and _handle_cloud_dom_disconnect(self_task)
+                ):
+                    return False
+
                 result = orig_wait_login(self_task, *args, **kwargs)
                 # Mirror upstream wait_login(): skip expensive full-screen maintenance OCR once logged in,
                 # otherwise every in-game is_main() ESC iteration wastes ~2-3s on CPU OCR and can starve
                 # short ensure_main(time_out=10) calls (e.g. DailyTask.claim_daily / claim_mail).
                 if (
-                    not result
+                    maintenance_checker is not None
+                    and not result
                     and not getattr(self_task, "logged_in", False)
-                    and getattr(self_task, "is_browser", lambda: False)()
+                    and callable(is_browser)
+                    and is_browser()
                 ):
                     try:
                         texts = self_task.ocr(log=False) or []
@@ -308,9 +318,13 @@ def install_hooks(
                 return result
 
             _patch(BaseWWTask, "wait_login", _maintenance_aware_wait_login)
-            installed["maintenance_wait_login"] = True
-        except Exception as e:
-            logger.debug("Skipping BaseWWTask.wait_login hook: %s", e)
+            installed["cloud_disconnect_wait_login"] = True
+            if maintenance_checker is not None:
+                installed["maintenance_wait_login"] = True
+    except Exception as e:
+        logger.debug("Skipping BaseWWTask.wait_login hook: %s", e)
+        installed["cloud_disconnect_wait_login"] = False
+        if maintenance_checker is not None:
             installed["maintenance_wait_login"] = False
 
     # 5. FindFeature.wait_feature: drop ambiguous 'team_close' in travel-vs-team waits
@@ -662,8 +676,11 @@ def install_hooks(
 
         def _skip_dialog_aware_is_main(self_task: Any, *args: Any, **kwargs: Any) -> Any:
             esc = kwargs.get("esc", args[0] if args else True)
+            is_browser = getattr(self_task, "is_browser", None)
+            if callable(is_browser) and is_browser():
+                if _handle_cloud_dom_disconnect(self_task):
+                    return False
             if not _task_in_team_and_world(self_task):
-                is_browser = getattr(self_task, "is_browser", None)
                 if (
                     callable(is_browser)
                     and is_browser()
@@ -1293,6 +1310,138 @@ def _is_cloud_web_lobby(task_obj: Any) -> bool:
     visible = str(text_fn() if callable(text_fn) else "")
     lowered = visible.lower()
     return any(hint in lowered or hint in visible for hint in _CLOUD_LOBBY_TEXT_HINTS)
+
+
+_MAX_HOOK_CLOUD_DISCONNECT_RETRIES = 5
+
+
+def _handle_cloud_dom_disconnect(
+    task_obj: Any,
+    *,
+    max_retries: int = _MAX_HOOK_CLOUD_DISCONNECT_RETRIES,
+) -> bool:
+    """Detect and dismiss Kuro Cloud HTML DOM error modals (e.g. 【云服务错误：...】) mid-task.
+
+    Works even when WebRTC ``<video>`` capture is still connected (which blinds OCR-based
+    ``BaseWWTask.find_cloud_disconnect`` to HTML overlays) and during ``wait_login()`` loops.
+    """
+    cap = _get_headless_capture(task_obj)
+    if cap is None:
+        return False
+    connected_fn = getattr(cap, "connected", None)
+    if callable(connected_fn) and not connected_fn():
+        return False
+    url_fn = getattr(cap, "get_current_url", None)
+    url = str(url_fn() if callable(url_fn) else "").lower()
+    if url and "mc.kurogames.com/cloud" not in url:
+        return False
+
+    from plugins.headless_cloud.kuro_cloud import _CLICK_CLOUD_EXIT_JS, detect_cloud_disconnect_modal
+
+    text_parts: list[str] = []
+    text_fn = getattr(cap, "get_visible_text", None)
+    if callable(text_fn):
+        try:
+            vis = text_fn() or ""
+            if isinstance(vis, str) and vis.strip():
+                text_parts.append(vis)
+        except Exception as err:
+            logger.debug("Cloud DOM disconnect text probe failed: %s", err)
+
+    hint = detect_cloud_disconnect_modal("\n".join(text_parts))
+    if not hint:
+        if getattr(task_obj, "_headless_cloud_error_retries", 0):
+            try:
+                setattr(task_obj, "_headless_cloud_error_retries", 0)
+            except Exception:
+                pass
+        return False
+
+    retries = int(getattr(task_obj, "_headless_cloud_error_retries", 0) or 0)
+    if retries >= max_retries:
+        msg = f"云服务连续错误（{hint}），已重试 {retries} 次仍无法恢复，已停止任务"
+        logger.error(msg)
+        _task_log_info(task_obj, msg)
+        raise RuntimeError(msg)
+
+    clicked = False
+    clicked_text = ""
+    click_fn = getattr(cap, "find_frame_and_click", None)
+    if callable(click_fn):
+        try:
+            native_res = click_fn(
+                ["text=退出游戏", "text=重新连接", "text=返回首页"],
+                prefer_url_substr=None,
+                timeout_ms=1000,
+            )
+            if isinstance(native_res, dict) and native_res.get("clicked"):
+                clicked = True
+                clicked_text = str(native_res.get("selector") or "退出游戏").replace("text=", "")
+        except Exception as err:
+            logger.debug("Native click for cloud error modal in hook failed: %s", err)
+
+    if not clicked:
+        all_frames_fn = getattr(cap, "evaluate_all_frames", None)
+        if callable(all_frames_fn):
+            try:
+                for frame in all_frames_fn(_CLICK_CLOUD_EXIT_JS) or []:
+                    res = frame.get("result") if isinstance(frame, dict) else None
+                    if isinstance(res, dict) and res.get("clicked"):
+                        clicked = True
+                        clicked_text = str(res.get("text") or "退出游戏")
+                        break
+            except Exception as err:
+                logger.debug("evaluate_all_frames(_CLICK_CLOUD_EXIT_JS) in hook failed: %s", err)
+        else:
+            eval_fn = getattr(cap, "evaluate_js", None)
+            if callable(eval_fn):
+                try:
+                    res = eval_fn(_CLICK_CLOUD_EXIT_JS)
+                    if isinstance(res, dict) and res.get("clicked"):
+                        clicked = True
+                        clicked_text = str(res.get("text") or "退出游戏")
+                except Exception as err:
+                    logger.debug("evaluate_js(_CLICK_CLOUD_EXIT_JS) in hook failed: %s", err)
+
+    reloaded = False
+    if retries >= 2 or (not clicked and retries >= 1):
+        reload_fn = getattr(cap, "reload_page", None)
+        if callable(reload_fn):
+            try:
+                reloaded = bool(reload_fn())
+            except Exception as err:
+                logger.debug("reload_page after cloud error modal in hook failed: %s", err)
+
+    try:
+        setattr(task_obj, "_headless_cloud_error_retries", retries + 1)
+    except Exception:
+        pass
+    try:
+        task_obj.logged_in = False
+    except Exception:
+        pass
+
+    logger.warning(
+        "Cloud DOM error modal detected mid-task (%s); clicked=%s(%s) reloaded=%s retry=%d/%d; resetting logged_in=False.",
+        hint,
+        clicked,
+        clicked_text,
+        reloaded,
+        retries + 1,
+        max_retries,
+    )
+    _task_log_info(
+        task_obj,
+        f"cloud DOM error modal ({hint}) detected; dismissed (clicked={clicked_text or clicked}, reloaded={reloaded})",
+    )
+    sleep_fn = getattr(task_obj, "sleep", None)
+    if callable(sleep_fn):
+        try:
+            sleep_fn(2.0)
+        except Exception as err:
+            if _is_unrecoverable_task_error(err):
+                raise
+    return True
 
 
 def _reset_stale_combat_state(task_obj: Any, reason: str) -> None:

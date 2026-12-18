@@ -886,11 +886,22 @@ _CLICK_CLOUD_EXIT_JS = r"""() => {
     for (let i = 0; i < 8 && p; i += 1) {
       const t = textOf(p);
       if (
+        t.indexOf('云服务错误') >= 0 || t.indexOf('云服务异常') >= 0 ||
+        t.indexOf('云游戏错误') >= 0 || t.indexOf('云游戏异常') >= 0 ||
+        t.indexOf('服务错误') >= 0 || t.indexOf('服务异常') >= 0 ||
         t.indexOf('云服务连接失败') >= 0 || t.indexOf('服务连接失败') >= 0 ||
-        t.indexOf('云游戏连接失败') >= 0 || t.indexOf('连接已断开') >= 0 ||
-        t.indexOf('已断开连接') >= 0 || t.indexOf('长时间未操作') >= 0 ||
-        t.indexOf('连接失败') >= 0 || t.indexOf('连接超时') >= 0 ||
-        t.indexOf('断开连接') >= 0
+        t.indexOf('云游戏连接失败') >= 0 || t.indexOf('连接云服务失败') >= 0 ||
+        t.indexOf('服务器断开') >= 0 || t.indexOf('连接已断开') >= 0 ||
+        t.indexOf('已断开连接') >= 0 || t.indexOf('网络已断开') >= 0 ||
+        t.indexOf('长时间未进行操作') >= 0 || t.indexOf('长时间未操作') >= 0 ||
+        t.indexOf('重连失败') >= 0 || t.indexOf('连接失败') >= 0 ||
+        t.indexOf('连接超时') >= 0 || t.indexOf('连接异常') >= 0 ||
+        t.indexOf('断开连接') >= 0 || t.indexOf('服务繁忙') >= 0 ||
+        t.indexOf('系统错误') >= 0 || t.indexOf('网络错误') >= 0 ||
+        t.indexOf('启动失败') >= 0 || t.indexOf('进入失败') >= 0 ||
+        t.indexOf('加载失败') >= 0 || t.indexOf('会话异常') >= 0 ||
+        t.indexOf('会话过期') >= 0 || t.indexOf('错误：') >= 0 ||
+        t.indexOf('错误:') >= 0
       ) {
         return true;
       }
@@ -922,13 +933,21 @@ _CLICK_CLOUD_EXIT_JS = r"""() => {
 
 
 _CLOUD_DISCONNECT_STRONG_HINTS = (
+    "云服务错误",
+    "云服务异常",
+    "云游戏错误",
+    "云游戏异常",
+    "服务错误",
+    "服务异常",
     "云服务连接失败",
     "服务连接失败",
     "云游戏连接失败",
     "连接云服务失败",
+    "服务器断开",
     "连接已断开",
     "已断开连接",
     "网络已断开",
+    "长时间未进行操作",
     "长时间未操作",
     "重连失败",
 )
@@ -938,6 +957,16 @@ _CLOUD_DISCONNECT_SOFT_HINTS = (
     "连接超时",
     "连接异常",
     "断开连接",
+    "服务繁忙",
+    "系统错误",
+    "网络错误",
+    "启动失败",
+    "进入失败",
+    "加载失败",
+    "会话异常",
+    "会话过期",
+    "错误：",
+    "错误:",
 )
 
 _CLOUD_DISCONNECT_ACTION_HINTS = (
@@ -3110,19 +3139,20 @@ class KuroCloudManager:
         if clicked:
             logger.warning(
                 "Cloud connection error popup detected (%s); clicked '%s' to exit and retry re-entry (#%d)",
-                reason or "云服务连接失败",
+                reason or "云服务错误",
                 clicked_text,
                 retry_count + 1,
             )
-        elif retry_count >= 1:
+        if retry_count >= 2 or (not clicked and retry_count >= 1):
             reload_fn = getattr(cap, "reload_page", None)
             if callable(reload_fn):
                 try:
                     reloaded = bool(reload_fn())
                     if reloaded:
                         logger.warning(
-                            "Cloud connection error popup (%s) had no clickable exit button; reloaded page (#%d)",
-                            reason or "云服务连接失败",
+                            "Cloud connection error popup (%s) %s; reloaded page (#%d)",
+                            reason or "云服务错误",
+                            "persisted across prior exit clicks" if clicked else "had no clickable exit button",
                             retry_count + 1,
                         )
                 except Exception as e:
